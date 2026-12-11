@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Steam Depot</string>
+    <string name="steam_device_name">Steam Depot Android</string>
+    <string name="channel_downloads_name">Depot Downloads</string>
+    <string name="channel_downloads_desc">Progress notifications for active Steam depot transfers.</string>
+</resources>

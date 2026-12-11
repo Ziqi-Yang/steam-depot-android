@@ -1,0 +1,227 @@
+package com.steamdepot.android.steam
+
+import android.content.Context
+import com.steamdepot.android.logging.AppLog
+import com.steamdepot.android.steam.transport.StableWebSocketConnection
+import `in`.dragonbra.javasteam.networking.steam3.IConnectionFactory
+import `in`.dragonbra.javasteam.networking.steam3.ProtocolTypes
+import `in`.dragonbra.javasteam.steam.discovery.FileServerListProvider
+import `in`.dragonbra.javasteam.steam.discovery.ServerRecord
+import `in`.dragonbra.javasteam.steam.handlers.steamapps.License
+import `in`.dragonbra.javasteam.steam.handlers.steamapps.SteamApps
+import `in`.dragonbra.javasteam.steam.handlers.steamcloud.SteamCloud
+import `in`.dragonbra.javasteam.steam.handlers.steamuser.SteamUser
+import `in`.dragonbra.javasteam.steam.steamclient.SteamClient
+import `in`.dragonbra.javasteam.steam.steamclient.callbackmgr.CallbackManager
+import `in`.dragonbra.javasteam.steam.steamclient.configuration.SteamConfiguration
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import java.io.File
+import java.util.EnumSet
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+enum class ConnectionState {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    LOGGED_IN,
+}
+
+class SteamClientManager(
+    context: Context,
+) {
+    companion object {
+        private const val TAG = "SteamClient"
+        private val PROTOCOL_TYPES: EnumSet<ProtocolTypes> =
+            EnumSet.of(ProtocolTypes.TCP, ProtocolTypes.WEB_SOCKET)
+    }
+
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val connectionPlan = SteamConnectionPlan()
+    private val reconnectMutex = Mutex()
+    private val disconnectAck = AtomicReference<CompletableDeferred<Unit>?>(null)
+
+    val httpClient: OkHttpClient =
+        OkHttpClient
+            .Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .build()
+
+    private val connectionFactory =
+        IConnectionFactory { configuration, protocolTypes ->
+            when {
+                protocolTypes.contains(ProtocolTypes.TCP) -> {
+                    IConnectionFactory.DEFAULT.createConnection(configuration, EnumSet.of(ProtocolTypes.TCP))
+                }
+
+                protocolTypes.contains(ProtocolTypes.WEB_SOCKET) -> {
+                    StableWebSocketConnection()
+                }
+
+                else -> {
+                    IConnectionFactory.DEFAULT.createConnection(configuration, protocolTypes)
+                }
+            }
+        }
+
+    val client: SteamClient =
+        SteamClient(
+            SteamConfiguration.create { builder ->
+                val cmCacheFile = File(context.cacheDir, "steam_cm_servers.bin")
+                builder
+                    .withServerListProvider(FileServerListProvider(cmCacheFile))
+                    .withProtocolTypes(PROTOCOL_TYPES)
+                    .withConnectionFactory(connectionFactory)
+                    .withHttpClient(httpClient)
+            },
+        )
+
+    val callbackManager: CallbackManager = CallbackManager(client)
+    val user: SteamUser = client.getHandler(SteamUser::class.java)!!
+    val apps: SteamApps = client.getHandler(SteamApps::class.java)!!
+    val cloud: SteamCloud = client.getHandler(SteamCloud::class.java)!!
+
+    private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+    val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+
+    private val _licenses = MutableStateFlow<List<License>>(emptyList())
+    val licenses: StateFlow<List<License>> = _licenses.asStateFlow()
+
+    @Volatile
+    private var callbackLoopJob: Job? = null
+
+    val isConnected: Boolean
+        get() =
+            client.isConnected &&
+                (_connectionState.value == ConnectionState.CONNECTED || _connectionState.value == ConnectionState.LOGGED_IN)
+
+    val isLoggedIn: Boolean
+        get() = client.isConnected && _connectionState.value == ConnectionState.LOGGED_IN
+
+    fun startCallbackLoop() {
+        if (callbackLoopJob?.isActive == true) return
+        callbackLoopJob =
+            scope.launch {
+                AppLog.d(TAG, "CallbackManager loop started")
+                while (isActive) {
+                    try {
+                        callbackManager.runWaitCallbacks(250L)
+                    } catch (e: Exception) {
+                        AppLog.w(TAG, "CallbackManager iteration error", e)
+                    }
+                }
+            }
+    }
+
+    fun connect() {
+        startCallbackLoop()
+        if (isConnected) {
+            return
+        }
+        _connectionState.value = ConnectionState.CONNECTING
+        val candidates =
+            runCatching {
+                client.configuration.serverList
+                    .getAllEndPoints()
+                    .toList()
+            }.getOrDefault(emptyList())
+        val firstServer = connectionPlan.begin(candidates)
+        connectTo(firstServer)
+    }
+
+    suspend fun forceReconnect(timeoutMs: Long = 20_000L) {
+        reconnectMutex.withLock {
+            startCallbackLoop()
+            AppLog.i(TAG, "Rebuilding Steam CM connection cleanly")
+            if (client.isConnected || _connectionState.value != ConnectionState.DISCONNECTED) {
+                val ack = CompletableDeferred<Unit>()
+                disconnectAck.set(ack)
+                connectionPlan.clear()
+                _connectionState.value = ConnectionState.DISCONNECTED
+                runCatching { client.disconnect() }
+                withTimeoutOrNull(3_000L) { ack.await() }
+                disconnectAck.compareAndSet(ack, null)
+                delay(150L)
+            }
+            connect()
+            withTimeout(timeoutMs) {
+                connectionState.first { state ->
+                    state == ConnectionState.CONNECTED || state == ConnectionState.LOGGED_IN
+                }
+            }
+        }
+    }
+
+    fun tryFallbackConnect(): Boolean {
+        val next = connectionPlan.retry() ?: return false
+        AppLog.i(TAG, "Retrying Steam CM via fallback ${next.endpoint} (${next.protocolTypes})")
+        _connectionState.value = ConnectionState.CONNECTING
+        connectTo(next)
+        return true
+    }
+
+    fun onConnected() {
+        connectionPlan.clear()
+        if (_connectionState.value != ConnectionState.LOGGED_IN) {
+            _connectionState.value = ConnectionState.CONNECTED
+        }
+    }
+
+    fun onLoggedIn() {
+        connectionPlan.clear()
+        _connectionState.value = ConnectionState.LOGGED_IN
+    }
+
+    fun onDisconnected(userInitiated: Boolean) {
+        val pendingAck = disconnectAck.getAndSet(null)
+        if (pendingAck != null) {
+            pendingAck.complete(Unit)
+            connectionPlan.clear()
+            _connectionState.value = ConnectionState.DISCONNECTED
+            return
+        }
+        if (!userInitiated && _connectionState.value == ConnectionState.CONNECTING && connectionPlan.hasRetry()) {
+            if (tryFallbackConnect()) return
+        }
+        connectionPlan.clear()
+        _connectionState.value = ConnectionState.DISCONNECTED
+    }
+
+    fun updateLicenses(licenseList: List<License>) {
+        _licenses.value = licenseList.toList()
+    }
+
+    fun disconnect() {
+        connectionPlan.clear()
+        _connectionState.value = ConnectionState.DISCONNECTED
+        runCatching { client.disconnect() }
+    }
+
+    private fun connectTo(server: ServerRecord?) {
+        if (server != null) {
+            AppLog.i(TAG, "Connecting to Steam CM ${server.endpoint} (${server.protocolTypes})")
+            client.connect(server)
+        } else {
+            AppLog.i(TAG, "Connecting to default Steam CM")
+            client.connect()
+        }
+    }
+}

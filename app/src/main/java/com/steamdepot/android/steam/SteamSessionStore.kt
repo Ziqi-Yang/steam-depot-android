@@ -1,0 +1,119 @@
+package com.steamdepot.android.steam
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.steamdepot.android.logging.AppLog
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+private val Context.sessionDataStore: DataStore<Preferences> by preferencesDataStore(name = "steam_depot_session")
+
+@Serializable
+data class SavedSteamSession(
+    val username: String,
+    val refreshToken: String,
+    val steamId: Long = 0L,
+    val guardData: String? = null,
+)
+
+class SteamSessionStore(
+    private val context: Context,
+) {
+    companion object {
+        private const val TAG = "SessionStore"
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEY_ALIAS = "steam_depot_session_aes_key"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_TAG_BITS = 128
+        private const val IV_LENGTH_BYTES = 12
+        private val KEY_ENCRYPTED_SESSION = stringPreferencesKey("encrypted_session_v1")
+
+        private val json =
+            Json {
+                ignoreUnknownKeys = true
+            }
+    }
+
+    val sessionFlow: Flow<SavedSteamSession?> =
+        context.sessionDataStore.data.map { prefs ->
+            val blob = prefs[KEY_ENCRYPTED_SESSION] ?: return@map null
+            decryptSession(blob)
+        }
+
+    suspend fun loadSession(): SavedSteamSession? = sessionFlow.first()
+
+    suspend fun saveSession(session: SavedSteamSession) {
+        val plaintext = json.encodeToString(session).toByteArray(Charsets.UTF_8)
+        val encrypted = encrypt(plaintext)
+        context.sessionDataStore.edit { prefs ->
+            prefs[KEY_ENCRYPTED_SESSION] = encrypted
+        }
+        AppLog.i(TAG, "Saved encrypted session for ${session.username.take(2)}***")
+    }
+
+    suspend fun clearSession() {
+        context.sessionDataStore.edit { prefs ->
+            prefs.remove(KEY_ENCRYPTED_SESSION)
+        }
+        AppLog.i(TAG, "Cleared saved Steam session")
+    }
+
+    private fun getOrCreateKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        if (existing != null) return existing.secretKey
+
+        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+        val spec =
+            KeyGenParameterSpec
+                .Builder(
+                    KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        keyGenerator.init(spec)
+        return keyGenerator.generateKey()
+    }
+
+    private fun encrypt(plaintext: ByteArray): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plaintext)
+        val combined = ByteArray(iv.size + ciphertext.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+        return Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    private fun decryptSession(encoded: String): SavedSteamSession? =
+        runCatching {
+            val combined = Base64.decode(encoded, Base64.NO_WRAP)
+            if (combined.size <= IV_LENGTH_BYTES) return null
+            val iv = combined.copyOfRange(0, IV_LENGTH_BYTES)
+            val ciphertext = combined.copyOfRange(IV_LENGTH_BYTES, combined.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            val plaintext = cipher.doFinal(ciphertext).toString(Charsets.UTF_8)
+            json.decodeFromString<SavedSteamSession>(plaintext)
+        }.onFailure { error ->
+            AppLog.w(TAG, "Failed to decrypt saved session", error)
+        }.getOrNull()
+}

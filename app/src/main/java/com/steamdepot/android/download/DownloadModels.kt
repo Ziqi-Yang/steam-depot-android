@@ -1,0 +1,45 @@
+package com.steamdepot.android.download
+
+enum class TransferStatus {
+    QUEUED,
+    PREPARING,
+    DOWNLOADING,
+    COMPLETED,
+    FAILED,
+    CANCELLED,
+}
+
+data class AppDownloadRequest(
+    val appId: Int,
+    val gameName: String,
+    val installDirectory: String,
+    val os: String = "windows",
+    val branch: String = "public",
+    val branchPassword: String? = null,
+    val depotIds: List<Int> = emptyList(),
+    val manifestIds: List<Long> = emptyList(),
+    val verify: Boolean = true,
+)
+
+data class TransferRecord(
+    val id: String,
+    val request: AppDownloadRequest,
+    val status: TransferStatus,
+    val progressFraction: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val bytesPerSecond: Long = 0L,
+    val currentFile: String = "",
+    val activeDepotId: Int? = null,
+    val errorMessage: String? = null,
+    val completedAtMs: Long = 0L,
+)
+
+data class DownloadQueueState(
+    val active: TransferRecord? = null,
+    val queued: List<TransferRecord> = emptyList(),
+    val history: List<TransferRecord> = emptyList(),
+) {
+    val activeCount: Int
+        get() = (if (active != null) 1 else 0) + queued.size
+}
