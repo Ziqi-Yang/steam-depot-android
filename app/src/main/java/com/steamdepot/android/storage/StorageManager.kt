@@ -99,16 +99,52 @@ class StorageManager(
             }
         }
 
-    fun resolveBaseDir(customRootPath: String? = null): File {
+    fun externalStorageRoot(): File = Environment.getExternalStorageDirectory()
+
+    fun defaultPublicBaseDir(): File {
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        return File(downloads, "SteamDepot")
+    }
+
+    /**
+     * Resolves the intended download root directory (always under shared Download/SteamDepot or the user's
+     * manually configured path — never silently falls back to hidden /Android/data/).
+     */
+    fun resolveDownloadBaseDir(customRootPath: String? = null): File =
         if (!customRootPath.isNullOrBlank()) {
-            val custom = File(customRootPath)
+            File(customRootPath.trim())
+        } else {
+            defaultPublicBaseDir()
+        }
+
+    fun suggestedDownloadRoots(): List<Pair<String, String>> {
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val documents = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        return listOf(
+            "Download / SteamDepot" to File(downloads, "SteamDepot").absolutePath,
+            "Download / SteamGames" to File(downloads, "SteamGames").absolutePath,
+            "Documents / SteamDepot" to File(documents, "SteamDepot").absolutePath,
+        )
+    }
+
+    fun listSubdirectories(dir: File): List<File> =
+        runCatching {
+            dir
+                .listFiles()
+                ?.filter { it.isDirectory && !it.name.startsWith(".") }
+                ?.sortedBy { it.name.lowercase() }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+
+    fun resolveBaseDir(customRootPath: String? = null): File {
+        if (!customRootPath.isNullOrBlank() && hasAllFilesAccess()) {
+            val custom = File(customRootPath.trim())
             if (custom.exists() || custom.mkdirs()) {
                 return custom
             }
         }
         if (hasAllFilesAccess()) {
-            val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val sharedDir = File(downloads, "SteamDepot")
+            val sharedDir = defaultPublicBaseDir()
             if (sharedDir.exists() || sharedDir.mkdirs()) {
                 return sharedDir
             }
@@ -119,7 +155,7 @@ class StorageManager(
 
     suspend fun gamesRootDir(): File {
         val current = settings.first()
-        return File(resolveBaseDir(current.customRootPath), "games").apply { mkdirs() }
+        return File(resolveDownloadBaseDir(current.customRootPath), "games")
     }
 
     suspend fun defaultGameDir(
@@ -145,11 +181,21 @@ class StorageManager(
         gameName: String,
         customRootPath: String? = null,
     ): Boolean {
-        val gamesDir = File(resolveBaseDir(customRootPath), "games")
-        val byName = File(gamesDir, Formatters.sanitizeDirectoryName(gameName, fallback = "app_$appId"))
-        val byId = File(gamesDir, "app_$appId")
-        return listOf(byName, byId).any { dir ->
-            dir.isDirectory && (dir.listFiles()?.any { !it.name.startsWith(".") } == true)
+        val candidates =
+            buildList {
+                add(File(resolveDownloadBaseDir(customRootPath), "games"))
+                val fallback = File(resolveBaseDir(customRootPath), "games")
+                if (fallback.absolutePath != first().absolutePath) {
+                    add(fallback)
+                }
+            }
+        val sanitized = Formatters.sanitizeDirectoryName(gameName, fallback = "app_$appId")
+        return candidates.any { gamesDir ->
+            val byName = File(gamesDir, sanitized)
+            val byId = File(gamesDir, "app_$appId")
+            listOf(byName, byId).any { dir ->
+                dir.isDirectory && (dir.listFiles()?.any { !it.name.startsWith(".") } == true)
+            }
         }
     }
 
@@ -258,6 +304,7 @@ class StorageManager(
         data: ByteArray,
         binding: SaveFolderBinding?,
         fallbackDir: File,
+        lastModifiedMs: Long? = null,
     ) {
         val sanitizedRel = relativePath.trimStart('/').replace('\\', '/')
         val treeUriStr = binding?.treeUri
@@ -272,6 +319,9 @@ class StorageManager(
         val outFile = File(targetDir, sanitizedRel)
         outFile.parentFile?.mkdirs()
         outFile.writeBytes(data)
+        if (lastModifiedMs != null && lastModifiedMs > 0L) {
+            runCatching { outFile.setLastModified(lastModifiedMs) }
+        }
     }
 
     private fun collectDocumentTreeFiles(

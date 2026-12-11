@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -39,15 +40,15 @@ fun StatusPill(
     backgroundColor: Color,
     modifier: Modifier = Modifier,
     dotColor: Color? = null,
-    fixedWidth: Dp? = null,
+    minWidth: Dp? = null,
 ) {
-    val widthMod = if (fixedWidth != null) modifier.width(fixedWidth) else modifier
+    val widthMod = if (minWidth != null) modifier.widthIn(min = minWidth) else modifier
     Row(
         modifier =
             widthMod
                 .clip(RoundedCornerShape(6.dp))
                 .background(backgroundColor)
-                .padding(horizontal = if (fixedWidth != null) 4.dp else 8.dp, vertical = 4.dp),
+                .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -66,6 +67,7 @@ fun StatusPill(
             color = textColor,
             style = MaterialTheme.typography.labelMedium,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
         )
@@ -98,7 +100,7 @@ fun SegmentedTabs(
                         .clip(RoundedCornerShape(7.dp))
                         .background(if (selected) palette.bg else Color.Transparent)
                         .clickable { onSelect(index) }
-                        .padding(vertical = 9.dp),
+                        .padding(horizontal = 6.dp, vertical = 9.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -107,6 +109,7 @@ fun SegmentedTabs(
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     color = if (selected) MaterialTheme.colorScheme.onBackground else palette.muted,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -118,12 +121,16 @@ fun SegmentedTabs(
 fun SectionLabel(
     text: String,
     modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
 ) {
     val palette = LocalMaritimePalette.current
     Text(
         text = text.uppercase(),
         style = MaterialTheme.typography.labelMedium,
         color = palette.muted,
+        maxLines = maxLines,
+        overflow = overflow,
         modifier = modifier,
     )
 }

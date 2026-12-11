@@ -8,8 +8,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -66,17 +68,26 @@ import com.steamdepot.android.cloud.CloudSyncEntry
 import com.steamdepot.android.cloud.CloudUploadCandidate
 import com.steamdepot.android.cloud.SaveSnapshot
 import com.steamdepot.android.cloud.SaveSyncState
+import com.steamdepot.android.library.GameDetails
+import com.steamdepot.android.ui.components.AllFilesAccessDialog
 import com.steamdepot.android.ui.components.BorderedContainer
+import com.steamdepot.android.ui.components.DirectoryPickerDialog
 import com.steamdepot.android.ui.components.GameThumbnail
 import com.steamdepot.android.ui.components.SectionLabel
 import com.steamdepot.android.ui.components.SegmentedTabs
 import com.steamdepot.android.ui.components.StatusPill
 import com.steamdepot.android.ui.theme.LocalMaritimePalette
 import com.steamdepot.android.util.Formatters
+import java.io.File
 
 @Composable
 fun GameDetailScreen(
     state: GameDetailUiState,
+    hasAllFilesAccess: Boolean,
+    defaultDownloadRootPath: String,
+    externalStorageRootPath: String,
+    listSubdirectories: (File) -> List<File>,
+    onRequestAllFilesAccess: () -> Unit,
     onBack: () -> Unit,
     onSelectOs: (String) -> Unit,
     onSelectBranch: (String) -> Unit,
@@ -85,6 +96,8 @@ fun GameDetailScreen(
     onTogglePinManifest: () -> Unit,
     onSetPinnedManifest: (Int, String) -> Unit,
     onToggleVerify: (Boolean) -> Unit,
+    onChangeInstallDirectory: (String) -> Unit,
+    onResetInstallDirectory: () -> Unit,
     onStartDownload: () -> Unit,
     onBindSaveTreeUri: (android.net.Uri) -> Unit,
     onResetSaveFolder: () -> Unit,
@@ -99,12 +112,16 @@ fun GameDetailScreen(
 ) {
     val palette = LocalMaritimePalette.current
     var activeTab by rememberSaveable { mutableIntStateOf(0) }
+    var showPermissionGate by rememberSaveable { mutableStateOf(false) }
+    var showInstallDirPicker by rememberSaveable { mutableStateOf(false) }
+
     val folderPicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) onBindSaveTreeUri(uri)
         }
 
     val details = state.details
+    val availablePlatforms = details?.availablePlatforms ?: GameDetails.CANONICAL_PLATFORMS
     val selectedDepots =
         details
             ?.depots
@@ -112,9 +129,12 @@ fun GameDetailScreen(
             .orEmpty()
     val estimatedSizeBytes = selectedDepots.sumOf { it.maxSizeBytes }
     val pushCount = CloudDiffCalculator.buildPushPlan(state.cloudEntries).size
+    val hasDownloadableDepots = details == null || (availablePlatforms.isNotEmpty() && state.selectedDepotIds.isNotEmpty())
 
     Scaffold(
         containerColor = palette.bg,
+        // Outer SteamDepotRoot Scaffold already handles system bar insets
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             when (activeTab) {
                 0 -> {
@@ -127,10 +147,22 @@ fun GameDetailScreen(
                         ) {
                             val sizePart =
                                 if (estimatedSizeBytes > 0L) " ${Formatters.formatBytes(estimatedSizeBytes)}" else ""
-                            val osLabel = state.selectedOs.replaceFirstChar(Char::uppercase)
+                            val osLabel = formatOsDisplayName(state.selectedOs)
+                            val buttonText =
+                                when {
+                                    details != null && availablePlatforms.isEmpty() -> "No Downloadable Depots"
+                                    details != null && state.selectedDepotIds.isEmpty() -> "Select at Least 1 Depot"
+                                    else -> "Download$sizePart ($osLabel)"
+                                }
                             Button(
-                                onClick = onStartDownload,
-                                enabled = !state.isLoadingDetails,
+                                onClick = {
+                                    if (!hasAllFilesAccess) {
+                                        showPermissionGate = true
+                                    } else {
+                                        onStartDownload()
+                                    }
+                                },
+                                enabled = !state.isLoadingDetails && hasDownloadableDepots,
                                 modifier = Modifier.fillMaxWidth().height(50.dp),
                                 shape = RoundedCornerShape(12.dp),
                                 colors =
@@ -145,19 +177,23 @@ fun GameDetailScreen(
                                     modifier = Modifier.size(18.dp).padding(end = 4.dp),
                                 )
                                 Text(
-                                    text = "Download$sizePart ($osLabel)",
+                                    text = buttonText,
                                     style = MaterialTheme.typography.labelLarge.copy(fontSize = 15.sp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             Text(
                                 text =
-                                    if (state.verifyChecksums) {
+                                    if (!hasAllFilesAccess) {
+                                        "All Files Access will be requested before downloading to Download/"
+                                    } else if (state.verifyChecksums) {
                                         "SHA-1 verified · Foreground service"
                                     } else {
                                         "Fast transfer · Foreground service"
                                     },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = palette.muted,
+                                color = if (!hasAllFilesAccess) palette.warning else palette.muted,
                                 textAlign = TextAlign.Center,
                             )
                         }
@@ -165,6 +201,8 @@ fun GameDetailScreen(
                 }
 
                 1 -> {
+                    val pullEnabled = state.cloudOperationLabel == null && state.cloudEntries.any { it.cloudFile != null }
+                    val pushEnabled = state.cloudOperationLabel == null && pushCount > 0
                     Column(modifier = Modifier.fillMaxWidth().background(palette.bg)) {
                         HorizontalDivider(color = palette.border)
                         Column(
@@ -178,8 +216,9 @@ fun GameDetailScreen(
                             ) {
                                 Button(
                                     onClick = onPullCloudSaves,
-                                    enabled = state.cloudOperationLabel == null && state.cloudEntries.any { it.cloudFile != null },
+                                    enabled = pullEnabled,
                                     modifier = Modifier.weight(1f).height(48.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                     shape = RoundedCornerShape(12.dp),
                                     colors =
                                         ButtonDefaults.buttonColors(
@@ -187,21 +226,32 @@ fun GameDetailScreen(
                                             contentColor = palette.onPrimary,
                                         ),
                                 ) {
-                                    Text("Pull from Cloud")
+                                    Text(
+                                        text = "Pull from Cloud",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                                 OutlinedButton(
                                     onClick = onRequestPushReview,
-                                    enabled = state.cloudOperationLabel == null && pushCount > 0,
+                                    enabled = pushEnabled,
                                     modifier = Modifier.weight(1f).height(48.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                     shape = RoundedCornerShape(12.dp),
                                     border =
                                         ButtonDefaults
-                                            .outlinedButtonBorder(enabled = pushCount > 0)
-                                            .copy(brush = SolidColor(palette.primary)),
+                                            .outlinedButtonBorder(enabled = pushEnabled)
+                                            .copy(
+                                                brush = SolidColor(if (pushEnabled) palette.primary else palette.border),
+                                            ),
                                 ) {
                                     Text(
                                         text = if (pushCount > 0) "Review Push ($pushCount)" else "Up to Date",
-                                        color = palette.primary,
+                                        color = if (pushEnabled) palette.primary else palette.muted,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -316,7 +366,7 @@ fun GameDetailScreen(
                 }
 
                 SegmentedTabs(
-                    options = listOf("Depots", "Cloud Saves", "Snapshots (${state.snapshots.size})"),
+                    options = listOf("Depots", "Cloud Saves", "Backups (${state.snapshots.size})"),
                     selectedIndex = activeTab,
                     onSelect = { activeTab = it },
                 )
@@ -360,6 +410,7 @@ fun GameDetailScreen(
                 0 -> {
                     DepotsTabContent(
                         state = state,
+                        availablePlatforms = availablePlatforms,
                         onSelectOs = onSelectOs,
                         onSelectBranch = onSelectBranch,
                         onBranchPasswordChange = onBranchPasswordChange,
@@ -367,6 +418,7 @@ fun GameDetailScreen(
                         onTogglePinManifest = onTogglePinManifest,
                         onSetPinnedManifest = onSetPinnedManifest,
                         onToggleVerify = onToggleVerify,
+                        onChangeInstallDirectory = { showInstallDirPicker = true },
                     )
                 }
 
@@ -399,11 +451,45 @@ fun GameDetailScreen(
             onDismiss = onDismissPush,
         )
     }
+
+    if (showPermissionGate) {
+        AllFilesAccessDialog(
+            defaultPath = defaultDownloadRootPath,
+            onGrant = {
+                showPermissionGate = false
+                onRequestAllFilesAccess()
+            },
+            onDismiss = { showPermissionGate = false },
+        )
+    }
+
+    if (showInstallDirPicker) {
+        DirectoryPickerDialog(
+            title = "Destination Folder",
+            currentPath = state.installDirectory,
+            defaultPath = state.defaultInstallDirectory,
+            externalRootPath = externalStorageRootPath,
+            hasAllFilesAccess = hasAllFilesAccess,
+            listSubdirectories = listSubdirectories,
+            onConfirm = onChangeInstallDirectory,
+            onResetDefault = onResetInstallDirectory,
+            onDismiss = { showInstallDirPicker = false },
+        )
+    }
 }
+
+private fun formatOsDisplayName(osKey: String): String =
+    when (osKey.lowercase()) {
+        "windows" -> "Windows"
+        "linux" -> "Linux"
+        "macos" -> "macOS"
+        else -> osKey.replaceFirstChar(Char::uppercase)
+    }
 
 @Composable
 private fun DepotsTabContent(
     state: GameDetailUiState,
+    availablePlatforms: List<String>,
     onSelectOs: (String) -> Unit,
     onSelectBranch: (String) -> Unit,
     onBranchPasswordChange: (String) -> Unit,
@@ -411,6 +497,7 @@ private fun DepotsTabContent(
     onTogglePinManifest: () -> Unit,
     onSetPinnedManifest: (Int, String) -> Unit,
     onToggleVerify: (Boolean) -> Unit,
+    onChangeInstallDirectory: () -> Unit,
 ) {
     val palette = LocalMaritimePalette.current
     var branchMenuExpanded by rememberSaveable { mutableStateOf(false) }
@@ -425,7 +512,12 @@ private fun DepotsTabContent(
     val details = state.details
     val branches = details?.branches.orEmpty()
     val activeBranchInfo = branches.firstOrNull { it.name == state.selectedBranch }
-    val matchingDepots = details?.depots?.filter { it.matchesOs(state.selectedOs) }.orEmpty()
+    val matchingDepots =
+        if (availablePlatforms.isEmpty() && details != null) {
+            emptyList()
+        } else {
+            details?.depots?.filter { it.matchesOs(state.selectedOs) }.orEmpty()
+        }
 
     Column(
         modifier =
@@ -437,31 +529,74 @@ private fun DepotsTabContent(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SectionLabel("Target Platform")
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                listOf("windows" to "Windows", "linux" to "Linux", "macos" to "macOS").forEach { (key, label) ->
-                    val selected = state.selectedOs == key
-                    Box(
+            when {
+                availablePlatforms.isEmpty() && details != null -> {
+                    BorderedContainer(backgroundColor = palette.surface) {
+                        Text(
+                            text = "No downloadable Windows, Linux, or macOS depots are listed for this AppID.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.muted,
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
+                }
+
+                availablePlatforms.size == 1 -> {
+                    val onlyPlatform = availablePlatforms.first()
+                    Row(
                         modifier =
                             Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (selected) palette.primary else palette.surface)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (selected) palette.primary else palette.border,
-                                    shape = RoundedCornerShape(8.dp),
-                                ).clickable { onSelectOs(key) }
-                                .padding(vertical = 10.dp),
-                        contentAlignment = Alignment.Center,
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surface)
+                                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (selected) palette.onPrimary else MaterialTheme.colorScheme.onBackground,
+                            text = formatOsDisplayName(onlyPlatform),
+                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp),
+                            color = MaterialTheme.colorScheme.onBackground,
                         )
+                        StatusPill(
+                            text = "ONLY AVAILABLE",
+                            textColor = palette.secondary,
+                            backgroundColor = palette.secondarySoft,
+                        )
+                    }
+                }
+
+                else -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        availablePlatforms.forEach { key ->
+                            val selected = state.selectedOs == key
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) palette.primary else palette.surface)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (selected) palette.primary else palette.border,
+                                            shape = RoundedCornerShape(8.dp),
+                                        ).clickable { onSelectOs(key) }
+                                        .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = formatOsDisplayName(key),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (selected) palette.onPrimary else MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -570,8 +705,12 @@ private fun DepotsTabContent(
                 BorderedContainer(backgroundColor = palette.surface) {
                     Text(
                         text =
-                            "No platform-specific depot metadata loaded yet. " +
-                                "Tapping Download will let DepotDownloader resolve matching depots automatically.",
+                            if (details == null) {
+                                "Depot metadata has not been loaded (offline or Steam request failed). " +
+                                    "Sign in and refresh or let DepotDownloader resolve matching depots automatically."
+                            } else {
+                                "No depots available for ${formatOsDisplayName(state.selectedOs)}."
+                            },
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.muted,
                         modifier = Modifier.padding(14.dp),
@@ -596,7 +735,7 @@ private fun DepotsTabContent(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Column(
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier.weight(1f).padding(end = 10.dp),
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
                                         Text(
@@ -664,25 +803,46 @@ private fun DepotsTabContent(
             }
         }
 
-        Column(
+        Row(
             modifier =
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
                     .background(palette.surface)
+                    .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                    .clickable(onClick = onChangeInstallDirectory)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = "Destination Folder",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onBackground,
-            )
-            Text(
-                text = state.installDirectory,
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.muted,
-            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = "Destination Folder",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = state.installDirectory,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = palette.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                modifier =
+                    Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(palette.bg)
+                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = "Change",
+                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+            }
         }
 
         Row(
@@ -690,7 +850,7 @@ private fun DepotsTabContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                 Text(
                     text = "Verify file checksums",
                     style = MaterialTheme.typography.labelLarge,
@@ -715,6 +875,13 @@ private fun CloudSavesTabContent(
     onRefresh: () -> Unit,
 ) {
     val palette = LocalMaritimePalette.current
+    val cloudPrefix =
+        state.cloudEntries
+            .firstOrNull { it.pathPrefix.isNotBlank() }
+            ?.pathPrefix
+            ?.trimEnd('/')
+            .orEmpty()
+
     Column(
         modifier =
             Modifier
@@ -742,7 +909,7 @@ private fun CloudSavesTabContent(
                 )
                 Text(
                     text = state.mappedSaveFolderLabel.ifBlank { "Default SteamDepot saves folder" },
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = palette.muted,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -771,23 +938,33 @@ private fun CloudSavesTabContent(
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            val prefixHeader =
-                state.cloudEntries
-                    .firstOrNull { it.pathPrefix.isNotBlank() }
-                    ?.pathPrefix
-                    ?.trimEnd('/')
-                    ?: "STEAM CLOUD MANIFEST"
-            SectionLabel(prefixHeader)
-            Text(
-                text = if (state.autoSnapshotEnabled) "AUTO-BACKUP ON" else "BACKUP OFF",
-                style = MaterialTheme.typography.labelMedium,
-                color = if (state.autoSnapshotEnabled) palette.success else palette.warning,
-            )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SectionLabel(
+                    text = "Steam Cloud Files",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                StatusPill(
+                    text = if (state.autoSnapshotEnabled) "AUTO-BACKUP ON" else "BACKUP OFF",
+                    textColor = if (state.autoSnapshotEnabled) palette.success else palette.warning,
+                    backgroundColor = if (state.autoSnapshotEnabled) palette.successSoft else palette.warningSoft,
+                )
+            }
+            if (cloudPrefix.isNotBlank()) {
+                Text(
+                    text = "Cloud path: $cloudPrefix",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                    color = palette.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
 
         if (state.isLoadingCloud) {
@@ -875,7 +1052,7 @@ private fun CloudFileRow(entry: CloudSyncEntry) {
             text = pillLabel,
             textColor = pillFg,
             backgroundColor = pillBg,
-            fixedWidth = 82.dp,
+            minWidth = 84.dp,
         )
     }
 }

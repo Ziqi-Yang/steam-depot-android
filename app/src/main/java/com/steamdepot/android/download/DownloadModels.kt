@@ -1,14 +1,19 @@
 package com.steamdepot.android.download
 
+import kotlinx.serialization.Serializable
+
+@Serializable
 enum class TransferStatus {
     QUEUED,
     PREPARING,
     DOWNLOADING,
+    PAUSED,
     COMPLETED,
     FAILED,
     CANCELLED,
 }
 
+@Serializable
 data class AppDownloadRequest(
     val appId: Int,
     val gameName: String,
@@ -21,6 +26,7 @@ data class AppDownloadRequest(
     val verify: Boolean = true,
 )
 
+@Serializable
 data class TransferRecord(
     val id: String,
     val request: AppDownloadRequest,
@@ -38,8 +44,12 @@ data class TransferRecord(
 data class DownloadQueueState(
     val active: TransferRecord? = null,
     val queued: List<TransferRecord> = emptyList(),
+    val paused: List<TransferRecord> = emptyList(),
     val history: List<TransferRecord> = emptyList(),
 ) {
     val activeCount: Int
         get() = (if (active != null) 1 else 0) + queued.size
+
+    val pausedCount: Int
+        get() = paused.size
 }

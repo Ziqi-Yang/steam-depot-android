@@ -32,6 +32,8 @@ data class GameDetailUiState(
     val showPinManifestInputs: Boolean = false,
     val verifyChecksums: Boolean = true,
     val installDirectory: String = "",
+    val defaultInstallDirectory: String = "",
+    val hasCustomInstallDirectory: Boolean = false,
     val isLoadingCloud: Boolean = false,
     val cloudEntries: List<CloudSyncEntry> = emptyList(),
     val snapshots: List<SaveSnapshot> = emptyList(),
@@ -88,41 +90,90 @@ class GameDetailViewModel(
                         details.branches.firstOrNull { it.name == "public" }?.name
                             ?: details.branches.firstOrNull()?.name
                             ?: "public"
+                    val platforms = details.availablePlatforms
+                    val initialOs =
+                        when {
+                            "windows" in platforms -> "windows"
+                            platforms.isNotEmpty() -> platforms.first()
+                            else -> "windows"
+                        }
                     val matchingDepots =
-                        details.depots
-                            .filter { it.matchesOs("windows") }
-                            .map { it.depotId }
-                            .toSet()
-                    _state.update {
-                        it.copy(
+                        if (platforms.isEmpty()) {
+                            emptySet()
+                        } else {
+                            details.depots
+                                .filter { it.matchesOs(initialOs) }
+                                .map { it.depotId }
+                                .toSet()
+                        }
+                    _state.update { current ->
+                        current.copy(
                             isLoadingDetails = false,
                             details = details,
+                            selectedOs = initialOs,
                             selectedBranch = initialBranch,
                             selectedDepotIds = matchingDepots,
-                            installDirectory = defaultDir,
+                            defaultInstallDirectory = defaultDir,
+                            installDirectory = if (current.hasCustomInstallDirectory) current.installDirectory else defaultDir,
                         )
                     }
                 }.onFailure { error ->
                     AppLog.w(TAG, "Failed to load PICS details for AppID $appId", error)
                     val fallbackDir = container.storageManager.defaultGameDir(appId, "app_$appId").absolutePath
-                    _state.update {
-                        it.copy(
+                    _state.update { current ->
+                        current.copy(
                             isLoadingDetails = false,
-                            installDirectory = fallbackDir,
+                            defaultInstallDirectory = fallbackDir,
+                            installDirectory = if (current.hasCustomInstallDirectory) current.installDirectory else fallbackDir,
                             errorMessage = error.message ?: "Could not load Steam metadata for AppID $appId.",
                         )
                     }
                 }
             } else {
                 val fallbackDir = container.storageManager.defaultGameDir(appId, "app_$appId").absolutePath
-                _state.update {
-                    it.copy(
+                _state.update { current ->
+                    current.copy(
                         isLoadingDetails = false,
-                        installDirectory = fallbackDir,
+                        defaultInstallDirectory = fallbackDir,
+                        installDirectory = if (current.hasCustomInstallDirectory) current.installDirectory else fallbackDir,
                     )
                 }
             }
             refreshCloud()
+        }
+    }
+
+    fun refreshInstallPathFromSettings() {
+        viewModelScope.launch {
+            val current = _state.value
+            val gameName = current.details?.name ?: "app_$appId"
+            val defaultDir = container.storageManager.defaultGameDir(appId, gameName).absolutePath
+            _state.update {
+                it.copy(
+                    defaultInstallDirectory = defaultDir,
+                    installDirectory = if (it.hasCustomInstallDirectory) it.installDirectory else defaultDir,
+                )
+            }
+        }
+    }
+
+    fun setInstallDirectory(path: String) {
+        val cleaned = path.trim()
+        if (cleaned.isBlank()) return
+        _state.update {
+            it.copy(
+                installDirectory = cleaned,
+                hasCustomInstallDirectory = cleaned.trimEnd('/') != it.defaultInstallDirectory.trimEnd('/'),
+            )
+        }
+    }
+
+    fun resetInstallDirectory() {
+        _state.update {
+            it.copy(
+                installDirectory = it.defaultInstallDirectory,
+                hasCustomInstallDirectory = false,
+            )
         }
     }
 
@@ -154,6 +205,10 @@ class GameDetailViewModel(
 
     fun selectOs(os: String) {
         val details = _state.value.details
+        val available = details?.availablePlatforms.orEmpty()
+        if (available.isNotEmpty() && os !in available) {
+            return
+        }
         val matching =
             details
                 ?.depots
@@ -214,7 +269,16 @@ class GameDetailViewModel(
     }
 
     fun enqueueDownload(): Boolean {
+        if (!container.storageManager.hasAllFilesAccess()) {
+            return false
+        }
         val current = _state.value
+        if (current.details != null && current.selectedDepotIds.isEmpty()) {
+            _state.update {
+                it.copy(errorMessage = "Select at least one depot to download.")
+            }
+            return false
+        }
         val gameName = current.details?.name ?: "App $appId"
         val orderedDepots = current.selectedDepotIds.sorted()
         val pinnedList = mutableListOf<Long>()

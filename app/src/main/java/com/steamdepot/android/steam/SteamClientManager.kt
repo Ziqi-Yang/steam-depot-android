@@ -5,11 +5,13 @@ import com.steamdepot.android.logging.AppLog
 import com.steamdepot.android.steam.transport.StableWebSocketConnection
 import `in`.dragonbra.javasteam.networking.steam3.IConnectionFactory
 import `in`.dragonbra.javasteam.networking.steam3.ProtocolTypes
+import `in`.dragonbra.javasteam.rpc.service.Player
 import `in`.dragonbra.javasteam.steam.discovery.FileServerListProvider
 import `in`.dragonbra.javasteam.steam.discovery.ServerRecord
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.License
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.SteamApps
 import `in`.dragonbra.javasteam.steam.handlers.steamcloud.SteamCloud
+import `in`.dragonbra.javasteam.steam.handlers.steamunifiedmessages.SteamUnifiedMessages
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.SteamUser
 import `in`.dragonbra.javasteam.steam.steamclient.SteamClient
 import `in`.dragonbra.javasteam.steam.steamclient.callbackmgr.CallbackManager
@@ -98,12 +100,20 @@ class SteamClientManager(
     val user: SteamUser = client.getHandler(SteamUser::class.java)!!
     val apps: SteamApps = client.getHandler(SteamApps::class.java)!!
     val cloud: SteamCloud = client.getHandler(SteamCloud::class.java)!!
+    val unifiedMessages: SteamUnifiedMessages = client.getHandler(SteamUnifiedMessages::class.java)!!
+    val playerService: Player = unifiedMessages.createService(Player::class.java)
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
     private val _licenses = MutableStateFlow<List<License>>(emptyList())
     val licenses: StateFlow<List<License>> = _licenses.asStateFlow()
+
+    private val _steamId = MutableStateFlow(0L)
+    val steamId: StateFlow<Long> = _steamId.asStateFlow()
+
+    val currentSteamId: Long
+        get() = _steamId.value.takeIf { it != 0L } ?: client.steamID?.convertToUInt64() ?: 0L
 
     @Volatile
     private var callbackLoopJob: Job? = null
@@ -185,8 +195,11 @@ class SteamClientManager(
         }
     }
 
-    fun onLoggedIn() {
+    fun onLoggedIn(steamId: Long = 0L) {
         connectionPlan.clear()
+        if (steamId != 0L) {
+            _steamId.value = steamId
+        }
         _connectionState.value = ConnectionState.LOGGED_IN
     }
 
@@ -211,6 +224,7 @@ class SteamClientManager(
 
     fun disconnect() {
         connectionPlan.clear()
+        _steamId.value = 0L
         _connectionState.value = ConnectionState.DISCONNECTED
         runCatching { client.disconnect() }
     }

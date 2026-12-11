@@ -83,9 +83,9 @@ fun SteamDepotRoot(container: AppContainer) {
 
     val authState by container.authManager.authState.collectAsStateWithLifecycle()
     val connectionState by container.steamClientManager.connectionState.collectAsStateWithLifecycle()
-    val licenses by container.steamClientManager.licenses.collectAsStateWithLifecycle()
     val games by container.libraryRepository.games.collectAsStateWithLifecycle()
     val isRefreshingLibrary by container.libraryRepository.isRefreshing.collectAsStateWithLifecycle()
+    val librarySyncProgress by container.libraryRepository.syncProgress.collectAsStateWithLifecycle()
     val downloadState by container.downloadCoordinator.state.collectAsStateWithLifecycle()
     val storageSettings by container.storageManager.settings.collectAsStateWithLifecycle(initialValue = StorageSettings())
     val logs by AppLog.entries.collectAsStateWithLifecycle()
@@ -119,12 +119,9 @@ fun SteamDepotRoot(container: AppContainer) {
                     popUpTo(Routes.SIGN_IN) { inclusive = true }
                 }
             }
-        }
-    }
-
-    LaunchedEffect(authState, licenses.size) {
-        if (authState is AuthState.LoggedIn && licenses.isNotEmpty() && games.isEmpty()) {
-            container.libraryRepository.refreshOwnedGames()
+            if (games.isEmpty()) {
+                container.libraryRepository.refreshOwnedGames()
+            }
         }
     }
 
@@ -132,10 +129,19 @@ fun SteamDepotRoot(container: AppContainer) {
     val currentRoute = navBackStackEntry?.destination?.route
     val showBottomBar = currentRoute in setOf(Routes.LIBRARY, Routes.DOWNLOADS, Routes.SETTINGS)
 
-    val resolvedStorageRoot =
+    val defaultDownloadRoot = remember { container.storageManager.defaultPublicBaseDir().absolutePath }
+    val externalStorageRoot = remember { container.storageManager.externalStorageRoot().absolutePath }
+    val suggestedDownloadRoots = remember { container.storageManager.suggestedDownloadRoots() }
+    val resolvedDownloadRoot =
         remember(storageSettings.customRootPath, hasAllFilesAccess, resumeTrigger) {
-            container.storageManager.resolveBaseDir(storageSettings.customRootPath).absolutePath
+            container.storageManager.resolveDownloadBaseDir(storageSettings.customRootPath).absolutePath
         }
+
+    val openAllFilesSettings: () -> Unit = {
+        runCatching {
+            context.startActivity(container.storageManager.buildAllFilesAccessIntent())
+        }
+    }
 
     Scaffold(
         containerColor = palette.bg,
@@ -187,6 +193,7 @@ fun SteamDepotRoot(container: AppContainer) {
                         games = games,
                         connectionState = connectionState,
                         isRefreshing = isRefreshingLibrary,
+                        syncProgress = librarySyncProgress,
                         downloadState = downloadState,
                         onRefresh = {
                             scope.launch { container.libraryRepository.refreshOwnedGames() }
@@ -210,9 +217,17 @@ fun SteamDepotRoot(container: AppContainer) {
                             key = "game_detail_$appId",
                             factory = GameDetailViewModel.factory(appId, container),
                         )
+                    LaunchedEffect(storageSettings.customRootPath, hasAllFilesAccess, resumeTrigger) {
+                        detailVm.refreshInstallPathFromSettings()
+                    }
                     val detailState by detailVm.state.collectAsStateWithLifecycle()
                     GameDetailScreen(
                         state = detailState,
+                        hasAllFilesAccess = hasAllFilesAccess,
+                        defaultDownloadRootPath = resolvedDownloadRoot,
+                        externalStorageRootPath = externalStorageRoot,
+                        listSubdirectories = container.storageManager::listSubdirectories,
+                        onRequestAllFilesAccess = openAllFilesSettings,
                         onBack = { navController.popBackStack() },
                         onSelectOs = detailVm::selectOs,
                         onSelectBranch = detailVm::selectBranch,
@@ -221,6 +236,8 @@ fun SteamDepotRoot(container: AppContainer) {
                         onTogglePinManifest = detailVm::togglePinManifestInputs,
                         onSetPinnedManifest = detailVm::setPinnedManifest,
                         onToggleVerify = detailVm::toggleVerifyChecksums,
+                        onChangeInstallDirectory = detailVm::setInstallDirectory,
+                        onResetInstallDirectory = detailVm::resetInstallDirectory,
                         onStartDownload = {
                             if (detailVm.enqueueDownload()) {
                                 navController.navigate(Routes.DOWNLOADS) {
@@ -245,14 +262,16 @@ fun SteamDepotRoot(container: AppContainer) {
                 composable(Routes.DOWNLOADS) {
                     DownloadsScreen(
                         queueState = downloadState,
-                        storageRootPath = resolvedStorageRoot,
+                        storageRootPath = resolvedDownloadRoot,
                         hasAllFilesAccess = hasAllFilesAccess,
-                        onRequestAllFilesAccess = {
-                            runCatching {
-                                context.startActivity(container.storageManager.buildAllFilesAccessIntent())
-                            }
+                        onRequestAllFilesAccess = openAllFilesSettings,
+                        onPauseActive = { container.downloadCoordinator.pauseActive() },
+                        onResumePaused = { container.downloadCoordinator.resumePaused(it) },
+                        onCancelActive = { deleteFiles -> container.downloadCoordinator.cancelActive(deleteFiles) },
+                        onCancelPaused = { id, deleteFiles ->
+                            container.downloadCoordinator.cancelPaused(id, deleteFiles)
                         },
-                        onCancelActive = { container.downloadCoordinator.cancelActive() },
+                        onRetryFailed = { container.downloadCoordinator.retryFailed(it) },
                         onRemoveQueued = { container.downloadCoordinator.removeQueued(it) },
                         onClearHistory = { container.downloadCoordinator.clearHistory() },
                     )
@@ -262,9 +281,13 @@ fun SteamDepotRoot(container: AppContainer) {
                     SettingsScreen(
                         authState = authState,
                         storageSettings = storageSettings,
-                        storageRootPath = resolvedStorageRoot,
+                        storageRootPath = resolvedDownloadRoot,
+                        defaultDownloadRootPath = defaultDownloadRoot,
+                        externalStorageRootPath = externalStorageRoot,
+                        suggestedDownloadRoots = suggestedDownloadRoots,
                         hasAllFilesAccess = hasAllFilesAccess,
                         logs = logs,
+                        listSubdirectories = container.storageManager::listSubdirectories,
                         onSignIn = { navController.navigate(Routes.SIGN_IN) },
                         onSignOut = {
                             container.authManager.signOut()
@@ -272,9 +295,11 @@ fun SteamDepotRoot(container: AppContainer) {
                                 popUpTo(0) { inclusive = true }
                             }
                         },
-                        onRequestAllFilesAccess = {
-                            runCatching {
-                                context.startActivity(container.storageManager.buildAllFilesAccessIntent())
+                        onRequestAllFilesAccess = openAllFilesSettings,
+                        onSetCustomRootPath = { picked ->
+                            scope.launch {
+                                container.storageManager.setCustomRootPath(picked)
+                                container.libraryRepository.refreshLocalStatusBadges()
                             }
                         },
                         onSetMaxDownloads = { count ->

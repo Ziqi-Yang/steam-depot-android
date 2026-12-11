@@ -12,6 +12,13 @@ object PicsMetadataParser {
         val type = common["type"].value?.lowercase() ?: "game"
         val developer = common["developer"].value.orEmpty()
         val publisher = common["publisher"].value.orEmpty()
+        val supportedOsList =
+            common["oslist"]
+                .value
+                ?.split(',')
+                ?.map { it.trim().lowercase() }
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
 
         val depotsNode = root["depots"]
         val branches = parseBranches(depotsNode["branches"])
@@ -31,6 +38,7 @@ object PicsMetadataParser {
             type = type,
             developer = developer,
             publisher = publisher,
+            supportedOsList = supportedOsList,
             branches = branches,
             depots = depots,
             cloudMaxBytes = cloudMaxBytes,
@@ -69,7 +77,8 @@ object PicsMetadataParser {
         return depotsNode.children
             .mapNotNull { child ->
                 val depotId = child.name?.toIntOrNull() ?: return@mapNotNull null
-                // Skip shared install depots that don't carry manifests or config
+                // Skip shared redistributable depots (e.g. Steamworks Common Redistributables)
+                if (child["sharedinstall"].asBoolean(false)) return@mapNotNull null
                 val manifestsNode = child["manifests"]
                 val configNode = child["config"]
                 val manifests = linkedMapOf<String, Long>()
@@ -90,6 +99,7 @@ object PicsMetadataParser {
                         }
                     }
                 }
+                if (manifests.isEmpty() && child["depotfromapp"].value != null) return@mapNotNull null
                 if (manifests.isEmpty() && configNode == KeyValue.INVALID) return@mapNotNull null
 
                 val osList =

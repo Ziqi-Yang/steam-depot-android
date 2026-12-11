@@ -6,6 +6,7 @@ import com.steamdepot.android.storage.StorageManager
 import com.steamdepot.android.util.Formatters
 import com.steamdepot.android.util.Formatters.toHexString
 import `in`.dragonbra.javasteam.enums.EResult
+import `in`.dragonbra.javasteam.protobufs.steamclient.Enums.ECloudStoragePersistState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.future.await
@@ -61,21 +62,24 @@ class SteamCloudRepository(
             AppLog.i(TAG, "Fetching Steam Cloud file list for AppID $appId")
             val changeList = clientManager.cloud.getAppFileListChange(appId, 0).await()
             val prefixes = changeList.pathPrefixes
-            changeList.files.map { file ->
-                val prefix =
-                    if (file.pathPrefixIndex in prefixes.indices) {
-                        prefixes[file.pathPrefixIndex]
-                    } else {
-                        ""
-                    }
-                CloudFileEntry(
-                    filename = file.filename,
-                    pathPrefix = prefix,
-                    sizeBytes = file.rawFileSize.toLong(),
-                    sha1Hex = file.shaFile.toHexString(),
-                    timestampMs = file.timestamp.time,
-                )
-            }
+            changeList.files
+                .filter { file ->
+                    file.persistState == ECloudStoragePersistState.k_ECloudStoragePersistStatePersisted
+                }.map { file ->
+                    val prefix =
+                        if (file.pathPrefixIndex in prefixes.indices) {
+                            prefixes[file.pathPrefixIndex]
+                        } else {
+                            ""
+                        }
+                    CloudFileEntry(
+                        filename = file.filename,
+                        pathPrefix = prefix,
+                        sizeBytes = file.rawFileSize.toLong(),
+                        sha1Hex = file.shaFile.toHexString(),
+                        timestampMs = file.timestamp.time,
+                    )
+                }
         }
 
     suspend fun pullCloudSaves(
@@ -104,12 +108,13 @@ class SteamCloudRepository(
 
             filesToPull.forEachIndexed { index, cloudFile ->
                 onProgress(index, filesToPull.size, cloudFile.normalizedRelativePath)
-                val bytes = downloadCloudFile(appId, cloudFile.fullCloudPath)
+                val bytes = downloadCloudFile(appId, cloudFile)
                 storageManager.writeLocalFile(
                     relativePath = cloudFile.normalizedRelativePath,
                     data = bytes,
                     binding = binding,
                     fallbackDir = fallbackDir,
+                    lastModifiedMs = cloudFile.timestampMs,
                 )
             }
             onProgress(filesToPull.size, filesToPull.size, "")
@@ -250,20 +255,39 @@ class SteamCloudRepository(
 
     private suspend fun downloadCloudFile(
         appId: Int,
-        fullCloudPath: String,
+        cloudFile: CloudFileEntry,
     ): ByteArray {
+        val fullCloudPath = cloudFile.fullCloudPath
         val downloadInfo = clientManager.cloud.clientFileDownload(appId, fullCloudPath).await()
+        if (downloadInfo.isExplicitDelete) {
+            error("Cloud file $fullCloudPath is marked as deleted on Steam Cloud.")
+        }
         val protocol = if (downloadInfo.useHttps) "https" else "http"
         val url = "$protocol://${downloadInfo.urlHost}${downloadInfo.urlPath}"
         val reqBuilder = Request.Builder().url(url).get()
         for (header in downloadInfo.requestHeaders) {
             reqBuilder.addHeader(header.name, header.value)
         }
-        return clientManager.httpClient.newCall(reqBuilder.build()).execute().use { response ->
-            if (!response.isSuccessful) {
-                error("Cloud download failed for $fullCloudPath (HTTP ${response.code})")
+        val wireBytes =
+            clientManager.httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    error("Cloud download failed for $fullCloudPath (HTTP ${response.code})")
+                }
+                response.body.bytes()
             }
-            response.body.bytes()
-        }
+        val expectedSha = downloadInfo.shaFile.toHexString().ifBlank { cloudFile.sha1Hex }
+        val decoded =
+            SteamCloudPayloadDecoder.decode(
+                wireBytes = wireBytes,
+                transferSize = downloadInfo.fileSize,
+                expectedRawSize = downloadInfo.rawFileSize.takeIf { it > 0 } ?: cloudFile.sizeBytes.toInt(),
+                expectedSha1Hex = expectedSha,
+            )
+        AppLog.d(
+            TAG,
+            "Decoded cloud file ${cloudFile.normalizedRelativePath}: " +
+                "wire=${wireBytes.size}B -> raw=${decoded.size}B (expected=${downloadInfo.rawFileSize}B)",
+        )
+        return decoded
     }
 }

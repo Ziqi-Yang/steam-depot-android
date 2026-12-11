@@ -3,8 +3,10 @@ package com.steamdepot.android.ui.settings
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.steamdepot.android.BuildConfig
@@ -39,9 +42,11 @@ import com.steamdepot.android.logging.LogEntry
 import com.steamdepot.android.steam.AuthState
 import com.steamdepot.android.storage.StorageSettings
 import com.steamdepot.android.ui.components.BorderedContainer
+import com.steamdepot.android.ui.components.DirectoryPickerDialog
 import com.steamdepot.android.ui.components.SectionLabel
 import com.steamdepot.android.ui.components.StatusPill
 import com.steamdepot.android.ui.theme.LocalMaritimePalette
+import java.io.File
 import kotlin.math.roundToInt
 
 @Composable
@@ -49,11 +54,16 @@ fun SettingsScreen(
     authState: AuthState,
     storageSettings: StorageSettings,
     storageRootPath: String,
+    defaultDownloadRootPath: String,
+    externalStorageRootPath: String,
+    suggestedDownloadRoots: List<Pair<String, String>>,
     hasAllFilesAccess: Boolean,
     logs: List<LogEntry>,
+    listSubdirectories: (File) -> List<File>,
     onSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
+    onSetCustomRootPath: (String?) -> Unit,
     onSetMaxDownloads: (Int) -> Unit,
     onSetVerifyDownloads: (Boolean) -> Unit,
     onSetAutoSnapshot: (Boolean) -> Unit,
@@ -62,6 +72,7 @@ fun SettingsScreen(
     val palette = LocalMaritimePalette.current
     val context = LocalContext.current
     var showLogs by rememberSaveable { mutableStateOf(false) }
+    var showDirectoryPicker by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier =
@@ -156,15 +167,20 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "All Files Access (MANAGE_EXTERNAL_STORAGE)",
+                                    text = "All Files Access",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = MaterialTheme.colorScheme.onBackground,
                                 )
                                 Text(
-                                    text = storageRootPath,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    text =
+                                        if (hasAllFilesAccess) {
+                                            "Enabled — downloads write directly to shared storage."
+                                        } else {
+                                            "Required before downloading game depots into Download/."
+                                        },
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
                                     color = palette.muted,
                                 )
                             }
@@ -173,6 +189,47 @@ fun SettingsScreen(
                                 textColor = if (hasAllFilesAccess) palette.success else palette.warning,
                                 backgroundColor = if (hasAllFilesAccess) palette.successSoft else palette.warningSoft,
                             )
+                        }
+
+                        HorizontalDivider(color = palette.border)
+
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showDirectoryPicker = true }
+                                    .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Download Directory",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                                Text(
+                                    text = storageRootPath,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = palette.muted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surface)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = "Change",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                            }
                         }
 
                         HorizontalDivider(color = palette.border)
@@ -291,6 +348,21 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showDirectoryPicker) {
+        DirectoryPickerDialog(
+            title = "Download Directory",
+            currentPath = storageRootPath,
+            defaultPath = defaultDownloadRootPath,
+            externalRootPath = externalStorageRootPath,
+            hasAllFilesAccess = hasAllFilesAccess,
+            presets = suggestedDownloadRoots,
+            listSubdirectories = listSubdirectories,
+            onConfirm = { picked -> onSetCustomRootPath(picked) },
+            onResetDefault = { onSetCustomRootPath(null) },
+            onDismiss = { showDirectoryPicker = false },
+        )
     }
 }
 

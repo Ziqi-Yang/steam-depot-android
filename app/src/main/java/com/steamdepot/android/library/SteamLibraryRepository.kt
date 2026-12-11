@@ -4,6 +4,8 @@ import android.content.Context
 import com.steamdepot.android.logging.AppLog
 import com.steamdepot.android.steam.SteamClientManager
 import com.steamdepot.android.storage.StorageManager
+import `in`.dragonbra.javasteam.enums.EResult
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesPlayerSteamclient.CPlayer_GetOwnedGames_Request
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.PICSProductInfo
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.PICSRequest
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.callback.PICSProductInfoCallback
@@ -14,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -26,8 +29,10 @@ class SteamLibraryRepository(
 ) {
     companion object {
         private const val TAG = "SteamLibrary"
-        private const val PICS_BATCH_SIZE = 40
+        private const val PACKAGE_BATCH_SIZE = 30
+        private const val APP_STREAM_BATCH_SIZE = 15
         private const val PICS_TIMEOUT_MS = 20_000L
+        private const val RPC_TIMEOUT_MS = 15_000L
         private val json =
             Json {
                 ignoreUnknownKeys = true
@@ -38,11 +43,16 @@ class SteamLibraryRepository(
     private val cacheFile: File
         get() = File(context.cacheDir, "steam_library_cache_v1.json")
 
+    private val syncMutex = Mutex()
+
     private val _games = MutableStateFlow<List<GameSummary>>(emptyList())
     val games: StateFlow<List<GameSummary>> = _games.asStateFlow()
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    private val _syncProgress = MutableStateFlow<LibrarySyncProgress?>(null)
+    val syncProgress: StateFlow<LibrarySyncProgress?> = _syncProgress.asStateFlow()
 
     private val detailsCache = LinkedHashMap<Int, GameDetails>()
 
@@ -68,56 +78,144 @@ class SteamLibraryRepository(
             if (!clientManager.isLoggedIn) {
                 return@withContext _games.value
             }
+            if (!syncMutex.tryLock()) {
+                AppLog.d(TAG, "Library refresh already in progress; skipping duplicate trigger")
+                return@withContext _games.value
+            }
+
             _isRefreshing.value = true
             try {
-                val licenses = clientManager.licenses.value
-                val packageIds = licenses.map { it.packageID }.distinct()
-                AppLog.i(TAG, "Refreshing library across ${packageIds.size} Steam packages")
+                val customRoot = storageManager.settings.first().customRootPath
+                val isDownloadedCheck: (Int, String) -> Boolean = { appId, name ->
+                    storageManager.isGameDownloaded(appId, name, customRoot)
+                }
 
-                val ownedAppIds = LinkedHashSet<Int>()
-                for (chunk in packageIds.chunked(PICS_BATCH_SIZE)) {
-                    val pkgInfo = fetchProductInfo(apps = emptyList(), packages = chunk.map { PICSRequest(it) })
-                    for ((_, pkg) in pkgInfo.packages) {
-                        ownedAppIds.addAll(PicsMetadataParser.parsePackageAppIds(pkg.keyValues))
+                // Phase A: Single-RPC Player.GetOwnedGames (~300ms) -> immediate library display
+                val rpcAppIds = LinkedHashSet<Int>()
+                val steamId = clientManager.currentSteamId
+                if (steamId != 0L) {
+                    _syncProgress.value = LibrarySyncProgress(stage = "Fetching owned games", loaded = 0, total = 0)
+                    val ownedFromRpc = fetchOwnedGamesViaPlayerRpc(steamId, isDownloadedCheck)
+                    if (ownedFromRpc.isNotEmpty()) {
+                        AppLog.i(TAG, "Player.GetOwnedGames returned ${ownedFromRpc.size} games immediately")
+                        ownedFromRpc.forEach { rpcAppIds += it.appId }
+                        val merged = SteamLibraryMerger.mergeOwnedGames(_games.value, ownedFromRpc)
+                        _games.value = merged
+                        persistCache(merged)
                     }
                 }
-                AppLog.i(TAG, "Resolved ${ownedAppIds.size} unique AppIDs from licenses")
 
-                val customRoot = storageManager.settings.first().customRootPath
-                val resolvedGames = mutableListOf<GameSummary>()
+                // Phase B: Stream PICS metadata for GetOwnedGames first (prioritizing recently played games
+                // so active titles get Cloud/developer badges within the first few seconds)
+                val knownAppIds = LinkedHashSet<Int>(_games.value.map { it.appId })
+                val primaryIds =
+                    _games.value
+                        .filter { it.appId in rpcAppIds }
+                        .sortedWith(
+                            compareByDescending<GameSummary> { it.lastPlayedEpochSec }
+                                .thenByDescending { it.playtimeMinutes }
+                                .thenBy { it.name.lowercase() },
+                        ).map { it.appId }
 
-                for (chunk in ownedAppIds.toList().chunked(PICS_BATCH_SIZE)) {
-                    val tokenMap =
+                if (primaryIds.isNotEmpty()) {
+                    streamPicsEnrichment(
+                        appIds = primaryIds,
+                        stageLabel = "Syncing metadata",
+                        isDownloadedCheck = isDownloadedCheck,
+                    )
+                }
+
+                // Phase C: Discover any additional owned/shared AppIDs from Steam licenses not returned by
+                // GetOwnedGames (e.g. family-shared or free sub packages), streaming batches live as they arrive
+                val licenses = clientManager.licenses.value
+                val packageIds = licenses.map { it.packageID }.distinct()
+                if (packageIds.isNotEmpty()) {
+                    val licenseAppIds = LinkedHashSet<Int>()
+                    val pkgChunks = packageIds.chunked(PACKAGE_BATCH_SIZE)
+                    pkgChunks.forEachIndexed { idx, chunk ->
+                        if (!clientManager.isLoggedIn) return@forEachIndexed
+                        _syncProgress.value =
+                            LibrarySyncProgress(
+                                stage = "Scanning Steam packages",
+                                loaded = idx * PACKAGE_BATCH_SIZE,
+                                total = packageIds.size,
+                            )
                         runCatching {
-                            clientManager.apps
-                                .picsGetAccessTokens(chunk, emptyList())
-                                .await()
-                                .appTokens
-                        }.getOrDefault(emptyMap())
-                    val requests = chunk.map { id -> PICSRequest(id, tokenMap[id] ?: 0L) }
-                    val appInfo = fetchProductInfo(apps = requests, packages = emptyList())
-                    for ((appId, app) in appInfo.apps) {
-                        val details = PicsMetadataParser.parseGameDetails(appId, app.keyValues)
-                        if (details.type == "game" || details.type == "application") {
-                            synchronized(detailsCache) {
-                                detailsCache[appId] = details
+                            val pkgInfo = fetchProductInfo(apps = emptyList(), packages = chunk.map { PICSRequest(it) })
+                            for ((_, pkg) in pkgInfo.packages) {
+                                licenseAppIds.addAll(PicsMetadataParser.parsePackageAppIds(pkg.keyValues))
                             }
-                            resolvedGames +=
-                                details.toSummary(
-                                    isDownloaded = storageManager.isGameDownloaded(appId, details.name, customRoot),
-                                )
+                        }.onFailure { error ->
+                            AppLog.w(TAG, "Package batch $idx failed; continuing", error)
+                        }
+                    }
+
+                    val remainingIds =
+                        licenseAppIds.filterNot { id ->
+                            id in rpcAppIds || (rpcAppIds.isNotEmpty() && id in knownAppIds)
+                        }
+                    if (remainingIds.isNotEmpty()) {
+                        AppLog.i(TAG, "Streaming ${remainingIds.size} additional AppIDs from Steam licenses")
+                        streamPicsEnrichment(
+                            appIds = remainingIds,
+                            stageLabel = "Loading remaining library",
+                            isDownloadedCheck = isDownloadedCheck,
+                        )
+                    }
+                }
+
+                persistCache(_games.value)
+                _games.value
+            } finally {
+                _syncProgress.value = null
+                _isRefreshing.value = false
+                syncMutex.unlock()
+            }
+        }
+
+    private suspend fun streamPicsEnrichment(
+        appIds: List<Int>,
+        stageLabel: String,
+        isDownloadedCheck: (appId: Int, name: String) -> Boolean,
+    ) {
+        val total = appIds.size
+        var processed = 0
+        var chunksSinceSave = 0
+        for (chunk in appIds.chunked(APP_STREAM_BATCH_SIZE)) {
+            if (!clientManager.isLoggedIn) break
+            _syncProgress.value = LibrarySyncProgress(stage = stageLabel, loaded = processed, total = total)
+            val batchDetails =
+                runCatching {
+                    fetchAppDetailsBatch(chunk)
+                }.onFailure { error ->
+                    AppLog.w(TAG, "PICS app batch failed (size=${chunk.size}); continuing", error)
+                }.getOrDefault(emptyList())
+
+            if (batchDetails.isNotEmpty()) {
+                synchronized(detailsCache) {
+                    for (details in batchDetails) {
+                        if (details.type == "game" || details.type == "application") {
+                            detailsCache[details.appId] = details
                         }
                     }
                 }
-
-                val sorted = resolvedGames.sortedBy { it.name.lowercase() }
-                _games.value = sorted
-                runCatching { cacheFile.writeText(json.encodeToString(sorted)) }
-                sorted
-            } finally {
-                _isRefreshing.value = false
+                val updated = SteamLibraryMerger.mergePicsBatch(_games.value, batchDetails, isDownloadedCheck)
+                _games.value = updated
+                chunksSinceSave += 1
+                if (chunksSinceSave >= 5) {
+                    persistCache(updated)
+                    chunksSinceSave = 0
+                }
             }
+            processed += chunk.size
+            _syncProgress.value =
+                LibrarySyncProgress(
+                    stage = stageLabel,
+                    loaded = processed.coerceAtMost(total),
+                    total = total,
+                )
         }
+    }
 
     suspend fun fetchGameDetails(
         appId: Int,
@@ -162,6 +260,66 @@ class SteamLibraryRepository(
                     )
                 }
         }
+
+    private suspend fun fetchOwnedGamesViaPlayerRpc(
+        steamId: Long,
+        isDownloadedLookup: (appId: Int, name: String) -> Boolean,
+    ): List<GameSummary> =
+        runCatching {
+            val request =
+                CPlayer_GetOwnedGames_Request
+                    .newBuilder()
+                    .setSteamid(steamId)
+                    .setIncludeAppinfo(true)
+                    .setIncludePlayedFreeGames(true)
+                    .setIncludeFreeSub(true)
+                    .setSkipUnvettedApps(false)
+                    .build()
+            val response =
+                withTimeout(RPC_TIMEOUT_MS) {
+                    clientManager.playerService
+                        .getOwnedGames(request)
+                        .toFuture()
+                        .await()
+                }
+            if (response.result != EResult.OK) {
+                AppLog.w(TAG, "Player.GetOwnedGames returned ${response.result}; will fall back to PICS")
+                return emptyList()
+            }
+            response.body.gamesList.mapNotNull { game ->
+                val appId = game.appid
+                if (appId <= 0) return@mapNotNull null
+                val name = game.name?.takeIf { it.isNotBlank() } ?: "App $appId"
+                GameSummary(
+                    appId = appId,
+                    name = name,
+                    isDownloaded = isDownloadedLookup(appId, name),
+                    lastPlayedEpochSec = game.rtimeLastPlayed.toLong().coerceAtLeast(0L),
+                    playtimeMinutes = game.playtimeForever.coerceAtLeast(0),
+                )
+            }
+        }.onFailure { error ->
+            AppLog.w(TAG, "Player.GetOwnedGames RPC failed; falling back to license scan", error)
+        }.getOrDefault(emptyList())
+
+    private suspend fun fetchAppDetailsBatch(appIds: List<Int>): List<GameDetails> {
+        val tokenMap =
+            runCatching {
+                clientManager.apps
+                    .picsGetAccessTokens(appIds, emptyList())
+                    .await()
+                    .appTokens
+            }.getOrDefault(emptyMap())
+        val requests = appIds.map { id -> PICSRequest(id, tokenMap[id] ?: 0L) }
+        val appInfo = fetchProductInfo(apps = requests, packages = emptyList())
+        return appInfo.apps.map { (appId, app) ->
+            PicsMetadataParser.parseGameDetails(appId, app.keyValues)
+        }
+    }
+
+    private fun persistCache(games: List<GameSummary>) {
+        runCatching { cacheFile.writeText(json.encodeToString(games)) }
+    }
 
     private data class PicsBatchResult(
         val apps: Map<Int, PICSProductInfo>,

@@ -579,7 +579,7 @@ class SteamAuthManager(
         val callback = lastCallback ?: error("Steam did not respond to LogOn.")
         if (callback.result == EResult.OK) {
             val steamId = callback.clientSteamID?.convertToUInt64() ?: 0L
-            clientManager.onLoggedIn()
+            clientManager.onLoggedIn(steamId)
             sessionStore.saveSession(
                 SavedSteamSession(
                     username = username,
