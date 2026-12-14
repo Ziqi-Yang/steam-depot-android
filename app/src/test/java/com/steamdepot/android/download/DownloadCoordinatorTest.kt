@@ -15,115 +15,160 @@ class DownloadCoordinatorTest {
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun `pause, persist, resume with verify=true, and cancel with delete`() {
+    fun `persists active, queued, paused, failed, completed and recovers interrupted active transfer on cold start`() {
         val actions = mutableListOf<Pair<String, Boolean>>()
         val deletedDirs = mutableListOf<File>()
-        val pausedFile = File(tempFolder.root, "paused_downloads.json")
-        val gameDir = File(tempFolder.root, "Download/SteamDepot/games/Mewgenics").apply { mkdirs() }
+        val stateFile = File(tempFolder.root, "downloads_state_v1.json")
+        val gameDir1 = File(tempFolder.root, "Download/SteamDepot/games/Mewgenics").apply { mkdirs() }
+        val gameDir2 = File(tempFolder.root, "Download/SteamDepot/games/STS2").apply { mkdirs() }
+        val gameDir3 = File(tempFolder.root, "Download/SteamDepot/games/Stardew").apply { mkdirs() }
 
         val coordinator =
             DownloadCoordinator(
                 serviceLauncher = { action, delete -> actions += action to delete },
-                pausedStorageFile = pausedFile,
+                stateStorageFile = stateFile,
                 deleteDirectory = { dir -> deletedDirs += dir },
             )
 
-        val request =
+        // Complete game 3 first so it lands in `completed`
+        coordinator.enqueue(
+            AppDownloadRequest(
+                appId = 413150,
+                gameName = "Stardew Valley",
+                installDirectory = gameDir3.absolutePath,
+            ),
+        )
+        coordinator.takeNextQueued()
+        coordinator.updateActive { it.copy(totalBytes = 640_000_000L, downloadedBytes = 640_000_000L) }
+        coordinator.finishActive(TransferStatus.COMPLETED)
+        assertEquals(1, coordinator.state.value.completed.size)
+
+        // Start game 1 (active) and enqueue game 2 (queued)
+        coordinator.enqueue(
             AppDownloadRequest(
                 appId = 686060,
                 gameName = "Mewgenics",
-                installDirectory = gameDir.absolutePath,
-                os = "windows",
-                branch = "public",
+                installDirectory = gameDir1.absolutePath,
                 verify = false,
-            )
-
-        val queued = coordinator.enqueue(request)
-        assertEquals(1, coordinator.state.value.queued.size)
-        assertEquals(DepotDownloadService.ACTION_PROCESS to false, actions.last())
-
-        val active = coordinator.takeNextQueued()
-        assertNotNull(active)
-        assertEquals(queued.id, active!!.id)
-        assertEquals(TransferStatus.PREPARING, active.status)
-        assertTrue(
-            coordinator.state.value.queued
-                .isEmpty(),
+            ),
         )
-
+        coordinator.enqueue(
+            AppDownloadRequest(
+                appId = 2868840,
+                gameName = "Slay the Spire 2",
+                installDirectory = gameDir2.absolutePath,
+            ),
+        )
+        coordinator.takeNextQueued()
         coordinator.updateActive {
             it.copy(
                 status = TransferStatus.DOWNLOADING,
-                progressFraction = 0.45f,
-                downloadedBytes = 450_000_000L,
+                progressFraction = 0.40f,
+                downloadedBytes = 400_000_000L,
                 totalBytes = 1_000_000_000L,
-                bytesPerSecond = 12_000_000L,
+                bytesPerSecond = 20_000_000L,
             )
         }
+        assertTrue(stateFile.exists())
 
-        coordinator.pauseActive()
-        assertEquals(DepotDownloadService.ACTION_PAUSE_ACTIVE to false, actions.last())
-
-        val paused = coordinator.pauseCurrentActive()
-        assertNotNull(paused)
-        assertNull(coordinator.state.value.active)
-        assertEquals(1, coordinator.state.value.paused.size)
-        assertEquals(TransferStatus.PAUSED, paused!!.status)
-        assertEquals(0.45f, paused.progressFraction, 0.001f)
-        assertEquals(0L, paused.bytesPerSecond)
-        assertTrue(pausedFile.exists())
-
-        // Fresh coordinator restores paused transfer from disk across app restarts
-        val restoredCoordinator =
+        // Simulate abrupt app crash/force-stop -> fresh DownloadCoordinator loads from disk!
+        // Disk checkpoint reports 520 MB (ahead of throttled 400 MB UI snapshot) -> reconciled!
+        val restored =
             DownloadCoordinator(
                 serviceLauncher = { action, delete -> actions += action to delete },
-                pausedStorageFile = pausedFile,
+                stateStorageFile = stateFile,
                 deleteDirectory = { dir -> deletedDirs += dir },
+                readCheckpointBytes = { dir ->
+                    if (dir.absolutePath == gameDir1.absolutePath) 520_000_000L else 0L
+                },
             )
-        assertEquals(1, restoredCoordinator.state.value.paused.size)
+
+        assertNull(restored.state.value.active)
+        assertEquals(1, restored.state.value.paused.size)
+        val recoveredMew =
+            restored.state.value.paused
+                .first()
+        assertEquals(686060, recoveredMew.request.appId)
+        assertEquals(TransferStatus.PAUSED, recoveredMew.status)
+        assertEquals(520_000_000L, recoveredMew.downloadedBytes)
+        assertEquals(0.52f, recoveredMew.progressFraction, 0.001f)
+        assertEquals(0L, recoveredMew.bytesPerSecond)
+        assertTrue(recoveredMew.currentFile.startsWith("Interrupted"))
+
+        assertEquals(1, restored.state.value.queued.size)
         assertEquals(
-            686060,
-            restoredCoordinator.state.value.paused
+            2868840,
+            restored.state.value.queued
                 .first()
                 .request.appId,
         )
 
-        val resumed = restoredCoordinator.resumePaused(paused.id)
+        assertEquals(1, restored.state.value.completed.size)
+        assertEquals(
+            413150,
+            restored.state.value.completed
+                .first()
+                .request.appId,
+        )
+
+        // Resume paused item -> moves to queued with verify=true and triggers service
+        val resumed = restored.resumePaused(recoveredMew.id)
         assertNotNull(resumed)
         assertTrue(resumed!!.request.verify)
         assertTrue(
-            restoredCoordinator.state.value.paused
+            restored.state.value.paused
                 .isEmpty(),
         )
-        assertEquals(1, restoredCoordinator.state.value.queued.size)
-        assertFalse(pausedFile.exists())
         assertEquals(DepotDownloadService.ACTION_PROCESS to false, actions.last())
 
-        // Take next, pause again, then cancelPaused with deleteFiles = true
-        restoredCoordinator.takeNextQueued()
-        val pausedAgain = restoredCoordinator.pauseCurrentActive()!!
-        restoredCoordinator.cancelPaused(pausedAgain.id, deleteFiles = true)
+        // Cancel paused cleanly removes entry (no CANCELLED log clutter) and deletes directory
+        restored.takeNextQueued()
+        val pausedAgain = restored.pauseCurrentActive()!!
+        restored.cancelPaused(pausedAgain.id, deleteFiles = true)
         assertTrue(
-            restoredCoordinator.state.value.paused
+            restored.state.value.paused
                 .isEmpty(),
         )
-        assertEquals(
-            TransferStatus.CANCELLED,
-            restoredCoordinator.state.value.history
-                .first()
-                .status,
+        assertTrue(
+            restored.state.value.failed
+                .isEmpty(),
         )
         assertEquals(1, deletedDirs.size)
-        assertEquals(gameDir.absolutePath, deletedDirs.first().absolutePath)
     }
 
     @Test
-    fun `retryFailed re-enqueues with verify enabled`() {
+    fun `migrates legacy paused_downloads_v1 json seamlessly`() {
+        val stateFile = File(tempFolder.root, "downloads_state_v1.json")
+        val legacyFile = File(tempFolder.root, "paused_downloads_v1.json")
+        legacyFile.writeText(
+            """[{"id":"legacy-1","request":{"appId":686060,"gameName":"Mewgenics","installDirectory":"/tmp/mew"},"status":"PAUSED","progressFraction":0.3,"downloadedBytes":300,"totalBytes":1000}]""",
+        )
+
+        val coordinator =
+            DownloadCoordinator(
+                serviceLauncher = { _, _ -> },
+                stateStorageFile = stateFile,
+                legacyPausedStorageFile = legacyFile,
+                readCheckpointBytes = { 0L },
+            )
+        assertEquals(1, coordinator.state.value.paused.size)
+        assertEquals(
+            "legacy-1",
+            coordinator.state.value.paused
+                .first()
+                .id,
+        )
+        assertFalse(legacyFile.exists())
+        assertTrue(stateFile.exists())
+    }
+
+    @Test
+    fun `retryFailed and dismissFailed manage failed cards cleanly without history log clutter`() {
         val actions = mutableListOf<Pair<String, Boolean>>()
         val coordinator =
             DownloadCoordinator(
                 serviceLauncher = { action, delete -> actions += action to delete },
-                pausedStorageFile = null,
+                stateStorageFile = null,
             )
 
         coordinator.enqueue(
@@ -136,13 +181,13 @@ class DownloadCoordinatorTest {
         )
         coordinator.takeNextQueued()
         val failed = coordinator.finishActive(TransferStatus.FAILED, "Network reset")!!
-        assertEquals(1, coordinator.state.value.history.size)
+        assertEquals(1, coordinator.state.value.failed.size)
 
         val retried = coordinator.retryFailed(failed.id)
         assertNotNull(retried)
         assertTrue(retried!!.request.verify)
         assertTrue(
-            coordinator.state.value.history
+            coordinator.state.value.failed
                 .isEmpty(),
         )
         assertEquals(1, coordinator.state.value.queued.size)

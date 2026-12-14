@@ -1,7 +1,5 @@
 package com.steamdepot.android.ui.settings
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,7 +20,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,14 +28,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.steamdepot.android.BuildConfig
-import com.steamdepot.android.logging.AppLog
-import com.steamdepot.android.logging.LogEntry
 import com.steamdepot.android.steam.AuthState
 import com.steamdepot.android.storage.StorageSettings
 import com.steamdepot.android.ui.components.BorderedContainer
@@ -58,7 +52,6 @@ fun SettingsScreen(
     externalStorageRootPath: String,
     suggestedDownloadRoots: List<Pair<String, String>>,
     hasAllFilesAccess: Boolean,
-    logs: List<LogEntry>,
     listSubdirectories: (File) -> List<File>,
     onSignIn: () -> Unit,
     onSignOut: () -> Unit,
@@ -68,11 +61,8 @@ fun SettingsScreen(
     onSetVerifyDownloads: (Boolean) -> Unit,
     onSetAutoSnapshot: (Boolean) -> Unit,
     onResetCdnCache: () -> Unit,
-    onClearLogs: () -> Unit,
 ) {
     val palette = LocalMaritimePalette.current
-    val context = LocalContext.current
-    var showLogs by rememberSaveable { mutableStateOf(false) }
     var showDirectoryPicker by rememberSaveable { mutableStateOf(false) }
     var cdnResetFeedback by rememberSaveable { mutableStateOf(false) }
 
@@ -328,67 +318,6 @@ fun SettingsScreen(
                                     text = "Reset",
                                     style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
                                     color = MaterialTheme.colorScheme.onBackground,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Diagnostics
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    SectionLabel("Diagnostics (${logs.size} events)")
-                    Text(
-                        text = if (showLogs) "HIDE" else "VIEW LOGS",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.secondary,
-                        modifier = Modifier.clickable { showLogs = !showLogs },
-                    )
-                }
-
-                if (showLogs) {
-                    Column(
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(palette.surface)
-                                .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                        ) {
-                            TextButton(
-                                onClick = {
-                                    val cm = context.getSystemService(ClipboardManager::class.java)
-                                    cm.setPrimaryClip(ClipData.newPlainText("SteamDepotLogs", AppLog.exportText()))
-                                },
-                            ) {
-                                Text("Copy")
-                            }
-                            TextButton(onClick = onClearLogs) {
-                                Text("Clear")
-                            }
-                        }
-                        if (logs.isEmpty()) {
-                            Text(
-                                text = "No diagnostic log entries yet.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.muted,
-                            )
-                        } else {
-                            logs.takeLast(40).reversed().forEach { entry ->
-                                Text(
-                                    text = entry.formatLine(),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
-                                    color = palette.muted,
                                 )
                             }
                         }

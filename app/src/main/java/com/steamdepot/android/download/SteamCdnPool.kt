@@ -12,7 +12,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -27,6 +29,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -40,9 +43,11 @@ internal data class CdnProbeHostEntry(
 
 @Serializable
 internal data class CdnProbeCachePayload(
+    val version: Int = SteamCdnPool.CACHE_VERSION,
     val serverSetKey: String,
     val createdAtMs: Long,
     val hosts: List<CdnProbeHostEntry>,
+    val badHosts: Set<String> = emptySet(),
 )
 
 data class CdnServerScore(
@@ -51,16 +56,47 @@ data class CdnServerScore(
     @Volatile var ewmaBytesPerSec: Double = 0.0,
     @Volatile var ttfbMs: Long = Long.MAX_VALUE,
     @Volatile var consecutiveErrors: Int = 0,
+    @Volatile var consecutiveSlowChunks: Int = 0,
     @Volatile var cooldownUntilMs: Long = 0L,
     @Volatile var probed: Boolean = false,
-)
+) {
+    val inFlight: AtomicInteger = AtomicInteger(0)
+}
 
 /**
- * Throughput-ranked Steam CDN server pool inspired by GameNative's `cdn_probe.rs`.
+ * Per-request permit lease returned by [SteamCdnPool.acquireServer] so live per-host concurrency
+ * stays strictly bounded at [SteamCdnPool.PER_HOST_CAP].
+ */
+class CdnServerLease internal constructor(
+    val entry: CdnServerScore,
+) {
+    private val released = AtomicBoolean(false)
+
+    val hostKey: String
+        get() = entry.hostKey
+
+    val server: Server
+        get() = entry.server
+
+    fun release() {
+        if (released.compareAndSet(false, true)) {
+            entry.inFlight.decrementAndGet()
+        }
+    }
+}
+
+/**
+ * Throughput-ranked Steam CDN server pool modeled on GameNative's `cdn_probe.rs` + `depot_writer.rs`
+ * and Zomdroid's `CdnServers.widen()`:
  *
- * Fetches up to 40 eligible SteamCache/CDN servers, probes candidate hosts with lightweight
- * 256 KiB Range-GETs (cached 30 minutes per assigned server set), routes ~90% of chunk traffic
- * to the top 4 fastest healthy hosts, and places slow/failing hosts into automatic cooldown.
+ * - Probes up to 24 assigned CDN hosts with 256 KiB Range-GETs (cached 30 min per assigned set,
+ *   discarded on congestion or bad-host invalidation).
+ * - Routes traffic ONLY to fast healthy hosts (`>= 25%` of top host speed, up to 6 hosts) — zero
+ *   blind routing to slow/unprobed runner-up servers that causes head-of-line stalls.
+ * - Enforces `PER_HOST_CAP = 8` concurrent requests per host with speed-proportional load balancing
+ *   (`ewmaBytesPerSec / (inFlight + 1)`).
+ * - Demotes slow/stalling hosts automatically and can widen once to neighbouring Steam cells if the
+ *   assigned cell degrades.
  */
 class SteamCdnPool(
     private val httpClient: OkHttpClient,
@@ -69,14 +105,26 @@ class SteamCdnPool(
 ) {
     companion object {
         private const val TAG = "SteamCdnPool"
+        internal const val CACHE_VERSION = 2
+        const val PER_HOST_CAP = 8
         private const val PROBE_CACHE_TTL_MS = 30L * 60L * 1000L
         private const val PROBE_RANGE_BYTES = 262_144 // 256 KiB
-        private const val PROBE_CONCURRENCY = 12
-        private const val PROBE_PER_HOST_TIMEOUT_MS = 3_000L
+        private const val PROBE_CANDIDATE_COUNT = 24
+        private const val PROBE_CONCURRENCY = 16
+        private const val PROBE_PER_HOST_TIMEOUT_MS = 2_500L
         private const val PROBE_TOTAL_DEADLINE_MS = 4_500L
+        private const val PROBE_CONGESTED_FLOOR_BPS = 1024.0 * 1024.0 // 1 MiB/s
         private const val HOST_COOLDOWN_MS = 60_000L
         private const val MAX_CONSECUTIVE_ERRORS = 2
-        private const val TOP_FAST_HOST_COUNT = 4
+        private const val MAX_CONSECUTIVE_SLOW_CHUNKS = 2
+        private const val SLOW_CHUNK_ELAPSED_MS = 5_000L
+        private const val SLOW_CHUNK_MIN_BPS = 200.0 * 1024.0
+        private const val SLOW_CHUNK_POOL_TOP_FLOOR_BPS = 2.0 * 1024.0 * 1024.0
+        private const val MAX_FAST_TIER_HOSTS = 6
+        private const val FAST_TIER_MIN_RATIO = 0.25
+        private const val FAST_TIER_MIN_BPS = 512.0 * 1024.0
+        private val OTHER_CELLS = intArrayOf(1, 4, 5, 14, 15, 25, 32, 33, 38, 50, 52, 63, 64, 66, 92, 116)
+        private const val WIDEN_TARGET_NEW_HOSTS = 12
 
         private val json =
             Json {
@@ -149,8 +197,17 @@ class SteamCdnPool(
     var proxyServer: Server? = null
         private set
 
+    private var steamContentRef: SteamContent? = null
+    private var loadedAppId: Int = 0
+    private val widenMutex = Mutex()
+
+    @Volatile
+    private var widened: Boolean = false
+
+    private val pickLock = Any()
     private val pickCounter = AtomicInteger(0)
     private val authTokens = ConcurrentHashMap<Pair<Int, String>, String>()
+    private val badHostsMarked = ConcurrentHashMap.newKeySet<String>()
     private val probeClient: OkHttpClient by lazy {
         httpClient
             .newBuilder()
@@ -165,28 +222,13 @@ class SteamCdnPool(
         appId: Int,
         maxServers: Int = 40,
     ) {
-        val rpcScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-        val rawServers =
-            try {
-                steamContent
-                    .getServersForSteamPipe(
-                        cellId = cellId,
-                        maxNumServers = maxServers,
-                        parentScope = rpcScope,
-                    ).await()
-            } finally {
-                rpcScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
-            }
+        steamContentRef = steamContent
+        loadedAppId = appId
+        widened = false
 
+        val rawServers = fetchSteamPipeServers(steamContent, cellId, maxServers)
         proxyServer = rawServers.firstOrNull { it.useAsProxy }
-        val eligible =
-            rawServers
-                .filter { server ->
-                    val hostOk = !(server.vHost ?: server.host).isNullOrBlank()
-                    val appOk = server.allowedAppIds.isEmpty() || appId in server.allowedAppIds
-                    hostOk && appOk && (server.type == "SteamCache" || server.type == "CDN")
-                }.sortedBy { it.weightedLoad }
-                .distinctBy { hostKeyFor(it) }
+        val eligible = filterEligibleServers(rawServers, appId)
 
         if (eligible.isEmpty()) {
             throw IOException("Steam returned no eligible CDN servers for AppID $appId (cellId=$cellId)")
@@ -210,16 +252,19 @@ class SteamCdnPool(
 
     fun isEmpty(): Boolean = pool.isEmpty()
 
-    fun currentFastestHostName(): String =
-        pool
-            .filter { System.currentTimeMillis() >= it.cooldownUntilMs }
+    fun currentFastestHostName(): String {
+        val now = System.currentTimeMillis()
+        return pool
+            .filter { now >= it.cooldownUntilMs }
             .maxByOrNull { it.ewmaBytesPerSec }
             ?.hostKey
             ?: pool.firstOrNull()?.hostKey.orEmpty()
+    }
 
     /**
-     * Probes up to 16 candidate servers concurrently using a 256 KiB Range-GET of an actual
+     * Probes up to 24 candidate servers concurrently using a 256 KiB Range-GET of an actual
      * depot chunk URL, ranking hosts by real measured throughput for this network.
+     * Widens once to other Steam cells if fewer than 2 fast hosts respond.
      */
     suspend fun probeServersIfNeeded(
         appId: Int,
@@ -228,24 +273,23 @@ class SteamCdnPool(
     ) {
         val snapshot = pool
         if (snapshot.size <= 1) return
-        if (snapshot.count { it.probed && it.ewmaBytesPerSec > 0.0 } >= minOf(TOP_FAST_HOST_COUNT, snapshot.size)) {
+        val fastCached =
+            snapshot.count { it.probed && it.ewmaBytesPerSec >= FAST_TIER_MIN_BPS && System.currentTimeMillis() >= it.cooldownUntilMs }
+        if (fastCached >= minOf(3, snapshot.size) && badHostsMarked.isEmpty()) {
             return
         }
 
-        val candidates = snapshot.take(16)
+        val candidates = snapshot.take(PROBE_CANDIDATE_COUNT)
         AppLog.i(TAG, "Probing ${candidates.size} Steam CDN hosts for fastest throughput...")
-        val semaphore = Semaphore(PROBE_CONCURRENCY)
+        probeHostBatch(candidates, appId, depotId, sampleChunkIdHex)
 
-        withTimeoutOrNull(PROBE_TOTAL_DEADLINE_MS) {
-            coroutineScope {
-                candidates
-                    .map { entry ->
-                        async(Dispatchers.IO) {
-                            semaphore.withPermit {
-                                probeSingleHost(entry, appId, depotId, sampleChunkIdHex)
-                            }
-                        }
-                    }.awaitAll()
+        // If the assigned cell yielded fewer than 2 fast hosts, widen once to neighbouring cells
+        val now = System.currentTimeMillis()
+        val fastCount = pool.count { it.probed && it.ewmaBytesPerSec >= FAST_TIER_MIN_BPS && now >= it.cooldownUntilMs }
+        if (fastCount < 2) {
+            val added = widenFromOtherCells()
+            if (added.isNotEmpty()) {
+                probeHostBatch(added, appId, depotId, sampleChunkIdHex)
             }
         }
 
@@ -262,7 +306,58 @@ class SteamCdnPool(
         AppLog.i(TAG, "Top probed CDN hosts: $summary")
     }
 
-    fun pickServer(excludeHostKeys: Set<String> = emptySet()): CdnServerScore {
+    /**
+     * Widens the pool once using servers from other Steam cells when the assigned cell degrades.
+     */
+    suspend fun widenFromOtherCells(): List<CdnServerScore> =
+        widenMutex.withLock {
+            if (widened) return@withLock emptyList()
+            widened = true
+            val steamContent = steamContentRef ?: return@withLock emptyList()
+            val known = pool.mapTo(HashSet()) { it.hostKey }
+            val newlyAdded = mutableListOf<CdnServerScore>()
+
+            for (cell in OTHER_CELLS) {
+                val raw =
+                    runCatching { fetchSteamPipeServers(steamContent, cell, 10) }
+                        .getOrDefault(emptyList())
+                val eligible = filterEligibleServers(raw, loadedAppId)
+                for (server in eligible) {
+                    val key = hostKeyFor(server)
+                    if (known.add(key)) {
+                        newlyAdded += CdnServerScore(server = server, hostKey = key)
+                    }
+                }
+                if (newlyAdded.size >= WIDEN_TARGET_NEW_HOSTS) break
+            }
+            if (newlyAdded.isNotEmpty()) {
+                pool = pool + newlyAdded
+                AppLog.i(TAG, "Widened CDN pool by ${newlyAdded.size} host(s) from neighbouring Steam cells")
+            }
+            newlyAdded
+        }
+
+    /**
+     * Acquires a concurrency-bounded server lease from the fast healthy tier.
+     * Never sends traffic to slow/unprobed runner-up hosts while fast hosts are healthy.
+     */
+    fun acquireServer(excludeHostKeys: Set<String> = emptySet()): CdnServerLease {
+        synchronized(pickLock) {
+            val chosen = selectBestServerLocked(excludeHostKeys)
+            chosen.inFlight.incrementAndGet()
+            return CdnServerLease(chosen)
+        }
+    }
+
+    /**
+     * Stateless host selection helper (used for manifest fetches and tests).
+     */
+    fun pickServer(excludeHostKeys: Set<String> = emptySet()): CdnServerScore =
+        synchronized(pickLock) {
+            selectBestServerLocked(excludeHostKeys)
+        }
+
+    private fun selectBestServerLocked(excludeHostKeys: Set<String>): CdnServerScore {
         val snapshot = pool
         if (snapshot.isEmpty()) {
             throw IOException("No Steam CDN servers available")
@@ -275,17 +370,41 @@ class SteamCdnPool(
                 .ifEmpty { snapshot }
 
         val ranked = healthy.sortedByDescending { it.ewmaBytesPerSec }
-        val step = pickCounter.getAndIncrement()
-        // Route 90% of requests across top 4 fastest hosts, 10% across runner-ups for discovery
-        val chosen =
-            if (ranked.size <= TOP_FAST_HOST_COUNT || step % 10 != 9) {
-                val topCount = minOf(TOP_FAST_HOST_COUNT, ranked.size)
-                ranked[step % topCount]
+        val topBps = ranked.first().ewmaBytesPerSec
+
+        val fastTier =
+            if (topBps > 0.0) {
+                val threshold = maxOf(FAST_TIER_MIN_BPS, topBps * FAST_TIER_MIN_RATIO)
+                val qualified = ranked.filter { it.ewmaBytesPerSec >= threshold }.take(MAX_FAST_TIER_HOSTS)
+                qualified.ifEmpty { ranked.take(minOf(2, ranked.size)) }
             } else {
-                val rest = ranked.drop(TOP_FAST_HOST_COUNT)
-                rest[(step / 10) % rest.size]
+                ranked.take(minOf(MAX_FAST_TIER_HOSTS, ranked.size))
             }
-        return chosen
+
+        val underCap = fastTier.filter { it.inFlight.get() < PER_HOST_CAP }
+        if (underCap.isNotEmpty()) {
+            if (topBps > 0.0) {
+                return underCap.maxBy { it.ewmaBytesPerSec / (it.inFlight.get() + 1).toDouble() }
+            }
+            val step = pickCounter.getAndIncrement()
+            val minLoad = underCap.minOf { it.inFlight.get() }
+            val leastLoaded = underCap.filter { it.inFlight.get() == minLoad }
+            return leastLoaded[Math.floorMod(step, leastLoaded.size)]
+        }
+
+        // All fast-tier hosts are at PER_HOST_CAP: check if another decent healthy host has spare room
+        if (topBps > 0.0) {
+            val overflow =
+                ranked
+                    .filter { it.inFlight.get() < PER_HOST_CAP && it.ewmaBytesPerSec >= topBps * 0.15 }
+                    .maxByOrNull { it.ewmaBytesPerSec / (it.inFlight.get() + 1).toDouble() }
+            if (overflow != null) {
+                return overflow
+            }
+        }
+
+        // Otherwise pick the least loaded host in the fast tier
+        return fastTier.minBy { it.inFlight.get() }
     }
 
     fun recordSuccess(
@@ -298,12 +417,42 @@ class SteamCdnPool(
         entry.consecutiveErrors = 0
         entry.cooldownUntilMs = 0L
         entry.probed = true
-        entry.ewmaBytesPerSec =
-            if (entry.ewmaBytesPerSec <= 0.0) {
-                instantBps
-            } else {
-                entry.ewmaBytesPerSec * 0.72 + instantBps * 0.28
-            }
+
+        val topPoolBps = pool.maxOfOrNull { it.ewmaBytesPerSec } ?: 0.0
+        val isSlowChunk =
+            bytes >= 64 * 1024 &&
+                (
+                    elapsedMs >= SLOW_CHUNK_ELAPSED_MS ||
+                        (topPoolBps >= SLOW_CHUNK_POOL_TOP_FLOOR_BPS && instantBps < SLOW_CHUNK_MIN_BPS)
+                )
+
+        if (isSlowChunk) {
+            entry.ewmaBytesPerSec =
+                if (entry.ewmaBytesPerSec <= 0.0) {
+                    instantBps
+                } else {
+                    entry.ewmaBytesPerSec * 0.40 + instantBps * 0.60
+                }
+            demoteSlowHost(entry)
+        } else {
+            entry.consecutiveSlowChunks = 0
+            entry.ewmaBytesPerSec =
+                if (entry.ewmaBytesPerSec <= 0.0) {
+                    instantBps
+                } else {
+                    entry.ewmaBytesPerSec * 0.72 + instantBps * 0.28
+                }
+        }
+    }
+
+    /**
+     * Called when a frontier hedged retry beats a straggling host so the slow edge is quickly
+     * deprioritized and cooled down without waiting for an HTTP timeout.
+     */
+    fun recordSlowHost(hostKey: String) {
+        val entry = pool.firstOrNull { it.hostKey == hostKey } ?: return
+        entry.ewmaBytesPerSec *= 0.45
+        demoteSlowHost(entry)
     }
 
     fun recordFailure(
@@ -315,6 +464,7 @@ class SteamCdnPool(
         if (immediateCooldown || entry.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
             entry.cooldownUntilMs = System.currentTimeMillis() + HOST_COOLDOWN_MS
             entry.ewmaBytesPerSec *= 0.25
+            markHostBadInCache(hostKey)
         }
     }
 
@@ -341,9 +491,12 @@ class SteamCdnPool(
     suspend fun fetchBytes(
         request: Request,
         client: OkHttpClient = httpClient,
+        onCallCreated: ((Call) -> Unit)? = null,
     ): HttpBytesResponse =
         suspendCancellableCoroutine { cont ->
+            val startNs = System.nanoTime()
             val call = client.newCall(request)
+            onCallCreated?.invoke(call)
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(
                 object : Callback {
@@ -362,13 +515,19 @@ class SteamCdnPool(
                     ) {
                         response.use { resp ->
                             try {
+                                val headersNs = System.nanoTime()
                                 val bytes = resp.body.bytes()
+                                val doneNs = System.nanoTime()
+                                val ttfbMs = ((headersNs - startNs) / 1_000_000L).coerceAtLeast(1L)
+                                val bodyMs = ((doneNs - headersNs) / 1_000_000L).coerceAtLeast(1L)
                                 if (cont.isActive) {
                                     cont.resume(
                                         HttpBytesResponse(
                                             code = resp.code,
                                             message = resp.message,
                                             bytes = bytes,
+                                            ttfbMs = ttfbMs,
+                                            bodyElapsedMs = bodyMs,
                                         ),
                                     )
                                 }
@@ -383,6 +542,75 @@ class SteamCdnPool(
             )
         }
 
+    private fun demoteSlowHost(entry: CdnServerScore) {
+        entry.consecutiveSlowChunks += 1
+        val now = System.currentTimeMillis()
+        val otherHealthyExists = pool.any { it.hostKey != entry.hostKey && now >= it.cooldownUntilMs }
+        if (otherHealthyExists && entry.consecutiveSlowChunks >= MAX_CONSECUTIVE_SLOW_CHUNKS) {
+            entry.cooldownUntilMs = now + HOST_COOLDOWN_MS
+            entry.consecutiveSlowChunks = 0
+            markHostBadInCache(entry.hostKey)
+            AppLog.w(TAG, "Cooling down slow CDN host ${entry.hostKey} for ${HOST_COOLDOWN_MS / 1000}s")
+        }
+    }
+
+    private fun markHostBadInCache(hostKey: String) {
+        if (badHostsMarked.add(hostKey)) {
+            persistProbeCache()
+        }
+    }
+
+    private suspend fun fetchSteamPipeServers(
+        steamContent: SteamContent,
+        cellId: Int,
+        maxServers: Int,
+    ): List<Server> {
+        val rpcScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        return try {
+            steamContent
+                .getServersForSteamPipe(
+                    cellId = cellId,
+                    maxNumServers = maxServers,
+                    parentScope = rpcScope,
+                ).await()
+        } finally {
+            rpcScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    private fun filterEligibleServers(
+        rawServers: List<Server>,
+        appId: Int,
+    ): List<Server> =
+        rawServers
+            .filter { server ->
+                val hostOk = !(server.vHost ?: server.host).isNullOrBlank()
+                val appOk = server.allowedAppIds.isEmpty() || appId in server.allowedAppIds
+                hostOk && appOk && (server.type == "SteamCache" || server.type == "CDN")
+            }.sortedBy { it.weightedLoad }
+            .distinctBy { hostKeyFor(it) }
+
+    private suspend fun probeHostBatch(
+        candidates: List<CdnServerScore>,
+        appId: Int,
+        depotId: Int,
+        sampleChunkIdHex: String,
+    ) {
+        val semaphore = Semaphore(PROBE_CONCURRENCY)
+        withTimeoutOrNull(PROBE_TOTAL_DEADLINE_MS) {
+            coroutineScope {
+                candidates
+                    .map { entry ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                probeSingleHost(entry, appId, depotId, sampleChunkIdHex)
+                            }
+                        }
+                    }.awaitAll()
+            }
+        }
+    }
+
     private suspend fun probeSingleHost(
         entry: CdnServerScore,
         appId: Int,
@@ -391,23 +619,23 @@ class SteamCdnPool(
     ) {
         val command = "depot/$depotId/chunk/$sampleChunkIdHex"
         var token = getCachedAuthToken(depotId, entry.hostKey)
-        val startNs = System.nanoTime()
         try {
-            var response =
-                executeProbeRequest(entry.server, command, token)
+            var response = executeProbeRequest(entry.server, command, token)
             if (response.code == 403 && token == null) {
                 token = refreshAuthToken(appId, depotId, entry.server)
                 if (token != null) {
                     response = executeProbeRequest(entry.server, command, token)
                 }
             }
-            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
             if (response.code in 200..299 && response.bytes.isNotEmpty()) {
-                val bps = (response.bytes.size.toDouble() * 1000.0) / elapsedMs.toDouble()
+                // Measure body transfer bandwidth (excluding cold TLS handshake latency on VPN/mobile links)
+                val effectiveMs = response.bodyElapsedMs.coerceAtLeast(5L)
+                val bps = (response.bytes.size.toDouble() * 1000.0) / effectiveMs.toDouble()
                 entry.ewmaBytesPerSec = bps
-                entry.ttfbMs = elapsedMs
+                entry.ttfbMs = response.ttfbMs
                 entry.probed = true
                 entry.consecutiveErrors = 0
+                entry.consecutiveSlowChunks = 0
                 entry.cooldownUntilMs = 0L
             } else {
                 entry.cooldownUntilMs = System.currentTimeMillis() + HOST_COOLDOWN_MS
@@ -457,7 +685,12 @@ class SteamCdnPool(
         runCatching {
             val cached = json.decodeFromString<CdnProbeCachePayload>(file.readText())
             val ageMs = System.currentTimeMillis() - cached.createdAtMs
-            if (ageMs > PROBE_CACHE_TTL_MS || cached.serverSetKey != serverSetKey()) {
+            if (
+                cached.version != CACHE_VERSION ||
+                ageMs > PROBE_CACHE_TTL_MS ||
+                cached.serverSetKey != serverSetKey() ||
+                cached.badHosts.isNotEmpty()
+            ) {
                 return
             }
             val byHost = cached.hosts.associateBy { it.hostKey }
@@ -488,14 +721,19 @@ class SteamCdnPool(
                         ttfbMs = it.ttfbMs,
                     )
                 }
-        if (probedHosts.isEmpty()) return
+        val topBps = probedHosts.maxOfOrNull { it.bytesPerSec } ?: 0.0
+        if (probedHosts.isEmpty() || (badHostsMarked.isEmpty() && topBps < PROBE_CONGESTED_FLOOR_BPS)) {
+            return
+        }
         runCatching {
             file.parentFile?.mkdirs()
             val payload =
                 CdnProbeCachePayload(
+                    version = CACHE_VERSION,
                     serverSetKey = serverSetKey(),
                     createdAtMs = System.currentTimeMillis(),
                     hosts = probedHosts,
+                    badHosts = badHostsMarked.toSet(),
                 )
             file.writeText(json.encodeToString(payload))
         }
@@ -506,6 +744,8 @@ data class HttpBytesResponse(
     val code: Int,
     val message: String,
     val bytes: ByteArray,
+    val ttfbMs: Long = 1L,
+    val bodyElapsedMs: Long = 1L,
 )
 
 suspend fun SteamContent.fetchCdnAuthTokenOrNull(

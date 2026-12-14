@@ -87,6 +87,7 @@ class SteamAuthManager(
         private const val CONNECT_TIMEOUT_MS = 25_000L
         private const val SINGLE_POLL_TIMEOUT_MS = 10_000L
         private const val OVERALL_POLL_DEADLINE_MS = 180_000L
+        private const val MAX_SILENT_RECONNECT_ATTEMPTS = 8
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -100,6 +101,9 @@ class SteamAuthManager(
 
     @Volatile
     private var activeAuthJob: Job? = null
+
+    @Volatile
+    private var silentReconnectJob: Job? = null
 
     init {
         registerCallbacks()
@@ -118,11 +122,8 @@ class SteamAuthManager(
             // Wake active poll loop so it immediately detects the drop and reconnects
             wakePollSignal.trySend(Unit)
             if (_authState.value is AuthState.LoggedIn && !callback.isUserInitiated) {
-                AppLog.w(TAG, "Lost Steam CM session; scheduling automatic reconnect")
-                scope.launch {
-                    delay(2_000L)
-                    resumeSavedSession(silent = true)
-                }
+                AppLog.w(TAG, "Lost Steam CM session; scheduling silent background reconnect")
+                scheduleSilentReconnect()
             }
         }
         cb.subscribe(LoggedOnCallback::class.java) { callback ->
@@ -211,6 +212,8 @@ class SteamAuthManager(
     }
 
     fun cancelActiveAttempt() {
+        silentReconnectJob?.cancel()
+        silentReconnectJob = null
         activeAuthJob?.cancel()
         activeAuthJob = null
         pendingGuardCode.getAndSet(null)?.cancel()
@@ -219,6 +222,69 @@ class SteamAuthManager(
         if (_authState.value !is AuthState.LoggedIn) {
             _authState.value = AuthState.Idle
         }
+    }
+
+    private fun scheduleSilentReconnect() {
+        if (silentReconnectJob?.isActive == true) return
+        silentReconnectJob =
+            scope.launch {
+                val saved = sessionStore.loadSession() ?: return@launch
+                for (attempt in 1..MAX_SILENT_RECONNECT_ATTEMPTS) {
+                    if (_authState.value !is AuthState.LoggedIn || clientManager.isLoggedIn) {
+                        return@launch
+                    }
+                    val backoffMs = minOf(10_000L, 1_500L + attempt * 1_250L)
+                    delay(backoffMs)
+                    if (_authState.value !is AuthState.LoggedIn || clientManager.isLoggedIn) {
+                        return@launch
+                    }
+                    if (!hasInternetConnection()) {
+                        AppLog.d(TAG, "Silent CM reconnect attempt $attempt deferred (no network)")
+                        continue
+                    }
+                    try {
+                        AppLog.i(TAG, "Silent CM reconnect attempt $attempt/$MAX_SILENT_RECONNECT_ATTEMPTS")
+                        clientManager.forceReconnect(CONNECT_TIMEOUT_MS)
+                        val deferred = CompletableDeferred<LoggedOnCallback>()
+                        pendingLogOn.set(deferred)
+                        val details =
+                            LogOnDetails().apply {
+                                this.username = saved.username
+                                this.accessToken = saved.refreshToken
+                                this.shouldRememberPassword = true
+                            }
+                        clientManager.user.logOn(details)
+                        val callback =
+                            try {
+                                withTimeout(CONNECT_TIMEOUT_MS) { deferred.await() }
+                            } finally {
+                                pendingLogOn.compareAndSet(deferred, null)
+                            }
+                        if (callback.result == EResult.OK) {
+                            val steamId = callback.clientSteamID?.convertToUInt64() ?: saved.steamId
+                            clientManager.onLoggedIn(steamId)
+                            AppLog.i(TAG, "Silent CM reconnect succeeded (steamId=$steamId)")
+                            return@launch
+                        }
+                        AppLog.w(TAG, "Silent CM LogOn returned ${callback.result}")
+                        if (
+                            callback.result == EResult.InvalidPassword ||
+                            callback.result == EResult.Expired ||
+                            callback.result == EResult.Revoked
+                        ) {
+                            sessionStore.clearSession()
+                            _authState.value =
+                                AuthState.Error("Steam session expired (${callback.result}). Please sign in again.")
+                            return@launch
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLog.w(TAG, "Silent CM reconnect attempt $attempt failed", e)
+                    }
+                }
+                AppLog.w(TAG, "Exhausted $MAX_SILENT_RECONNECT_ATTEMPTS silent CM reconnect attempts")
+            }
     }
 
     fun signOut() {

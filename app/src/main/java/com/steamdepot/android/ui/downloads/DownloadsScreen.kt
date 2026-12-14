@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,9 +19,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -61,14 +63,24 @@ import com.steamdepot.android.ui.theme.LocalMaritimePalette
 import com.steamdepot.android.ui.theme.SteamDepotTheme
 import com.steamdepot.android.util.Formatters
 
-private sealed class CancelTarget {
-    data class Active(
-        val record: TransferRecord,
-    ) : CancelTarget()
+private sealed class RemovalTarget {
+    abstract val record: TransferRecord
 
-    data class Paused(
-        val record: TransferRecord,
-    ) : CancelTarget()
+    data class CancelActive(
+        override val record: TransferRecord,
+    ) : RemovalTarget()
+
+    data class CancelPaused(
+        override val record: TransferRecord,
+    ) : RemovalTarget()
+
+    data class DismissFailed(
+        override val record: TransferRecord,
+    ) : RemovalTarget()
+
+    data class RemoveCompleted(
+        override val record: TransferRecord,
+    ) : RemovalTarget()
 }
 
 @Composable
@@ -79,15 +91,18 @@ fun DownloadsScreen(
     onRequestAllFilesAccess: () -> Unit,
     onPauseActive: () -> Unit,
     onResumePaused: (String) -> Unit,
+    onStartQueuedNow: (String) -> Unit,
     onCancelActive: (deleteFiles: Boolean) -> Unit,
     onCancelPaused: (id: String, deleteFiles: Boolean) -> Unit,
     onRetryFailed: (String) -> Unit,
+    onDismissFailed: (id: String, deleteFiles: Boolean) -> Unit,
     onRemoveQueued: (String) -> Unit,
-    onClearHistory: () -> Unit,
+    onVerifyCompleted: (String) -> Unit,
+    onRemoveCompleted: (id: String, deleteFiles: Boolean) -> Unit,
 ) {
     val palette = LocalMaritimePalette.current
-    var cancelTarget by remember { mutableStateOf<CancelTarget?>(null) }
-    var deleteFilesOnCancel by rememberSaveable { mutableStateOf(true) }
+    var removalTarget by remember { mutableStateOf<RemovalTarget?>(null) }
+    var deleteFilesChecked by rememberSaveable { mutableStateOf(true) }
     var showPermissionGate by rememberSaveable { mutableStateOf(false) }
 
     Column(
@@ -96,7 +111,6 @@ fun DownloadsScreen(
                 .fillMaxSize()
                 .background(palette.bg),
     ) {
-        // Header matching Paper Artboard 05
         Column(
             modifier =
                 Modifier
@@ -114,26 +128,32 @@ fun DownloadsScreen(
                     style = MaterialTheme.typography.headlineLarge,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
-                val badgeText =
+                val (badgeText, badgeFg, badgeBg) =
                     when {
-                        queueState.activeCount > 0 -> "${queueState.activeCount} ACTIVE"
-                        queueState.pausedCount > 0 -> "${queueState.pausedCount} PAUSED"
-                        else -> "0 ACTIVE"
+                        queueState.activeCount > 0 -> {
+                            Triple("${queueState.activeCount} ACTIVE", palette.secondary, palette.secondarySoft)
+                        }
+
+                        queueState.pausedCount > 0 -> {
+                            Triple("${queueState.pausedCount} PAUSED", palette.warning, palette.warningSoft)
+                        }
+
+                        queueState.failed.isNotEmpty() -> {
+                            Triple("${queueState.failed.size} FAILED", palette.danger, palette.dangerSoft)
+                        }
+
+                        queueState.completed.isNotEmpty() -> {
+                            Triple("${queueState.completed.size} READY", palette.success, palette.successSoft)
+                        }
+
+                        else -> {
+                            Triple("IDLE", palette.muted, palette.surface)
+                        }
                     }
                 StatusPill(
                     text = badgeText,
-                    textColor =
-                        when {
-                            queueState.activeCount > 0 -> palette.secondary
-                            queueState.pausedCount > 0 -> palette.warning
-                            else -> palette.muted
-                        },
-                    backgroundColor =
-                        when {
-                            queueState.activeCount > 0 -> palette.secondarySoft
-                            queueState.pausedCount > 0 -> palette.warningSoft
-                            else -> palette.surface
-                        },
+                    textColor = badgeFg,
+                    backgroundColor = badgeBg,
                 )
             }
 
@@ -180,24 +200,31 @@ fun DownloadsScreen(
                     .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
+            val hasAnyTransfers =
+                queueState.active != null ||
+                    queueState.paused.isNotEmpty() ||
+                    queueState.failed.isNotEmpty() ||
+                    queueState.queued.isNotEmpty() ||
+                    queueState.completed.isNotEmpty()
+
             val active = queueState.active
             if (active != null) {
                 ActiveTransferHeroCard(
                     record = active,
                     onPause = onPauseActive,
                     onCancel = {
-                        deleteFilesOnCancel = true
-                        cancelTarget = CancelTarget.Active(active)
+                        deleteFilesChecked = true
+                        removalTarget = RemovalTarget.CancelActive(active)
                     },
                 )
-            } else if (queueState.paused.isEmpty()) {
+            } else if (!hasAnyTransfers) {
                 BorderedContainer(backgroundColor = palette.surface) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = "No active depot downloads",
+                            text = "No depot downloads yet",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onBackground,
                         )
@@ -224,8 +251,30 @@ fun DownloadsScreen(
                                 }
                             },
                             onCancel = {
-                                deleteFilesOnCancel = true
-                                cancelTarget = CancelTarget.Paused(pausedItem)
+                                deleteFilesChecked = true
+                                removalTarget = RemovalTarget.CancelPaused(pausedItem)
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (queueState.failed.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionLabel("Needs Attention (${queueState.failed.size})")
+                    queueState.failed.forEach { failedItem ->
+                        FailedTransferCard(
+                            record = failedItem,
+                            onRetry = {
+                                if (hasAllFilesAccess) {
+                                    onRetryFailed(failedItem.id)
+                                } else {
+                                    showPermissionGate = true
+                                }
+                            },
+                            onDismiss = {
+                                deleteFilesChecked = false
+                                removalTarget = RemovalTarget.DismissFailed(failedItem)
                             },
                         )
                     }
@@ -237,11 +286,11 @@ fun DownloadsScreen(
                     SectionLabel("Queued (${queueState.queued.size})")
                     queueState.queued.forEach { item ->
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = item.request.gameName,
                                     style = MaterialTheme.typography.titleMedium,
@@ -255,8 +304,21 @@ fun DownloadsScreen(
                                     color = palette.muted,
                                 )
                             }
-                            TextButton(onClick = { onRemoveQueued(item.id) }) {
-                                Text("Remove")
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        if (hasAllFilesAccess) {
+                                            onStartQueuedNow(item.id)
+                                        } else {
+                                            showPermissionGate = true
+                                        }
+                                    },
+                                ) {
+                                    Text("Start")
+                                }
+                                TextButton(onClick = { onRemoveQueued(item.id) }) {
+                                    Text("Remove")
+                                }
                             }
                         }
                         HorizontalDivider(color = palette.border)
@@ -264,55 +326,68 @@ fun DownloadsScreen(
                 }
             }
 
-            if (queueState.history.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        SectionLabel("Completed & Recent")
-                        Text(
-                            text = "CLEAR",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.secondary,
-                            modifier = Modifier.clickable(onClick = onClearHistory),
-                        )
-                    }
-                    queueState.history.forEach { record ->
-                        HistoryRow(
-                            record = record,
-                            onRetry = {
+            if (queueState.completed.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionLabel("Downloaded (${queueState.completed.size})")
+                    queueState.completed.forEach { doneItem ->
+                        CompletedTransferCard(
+                            record = doneItem,
+                            onVerify = {
                                 if (hasAllFilesAccess) {
-                                    onRetryFailed(record.id)
+                                    onVerifyCompleted(doneItem.id)
                                 } else {
                                     showPermissionGate = true
                                 }
                             },
+                            onRemove = {
+                                deleteFilesChecked = false
+                                removalTarget = RemovalTarget.RemoveCompleted(doneItem)
+                            },
                         )
-                        HorizontalDivider(color = palette.border)
                     }
                 }
             }
         }
     }
 
-    val pendingCancel = cancelTarget
-    if (pendingCancel != null) {
-        val targetRecord =
-            when (pendingCancel) {
-                is CancelTarget.Active -> pendingCancel.record
-                is CancelTarget.Paused -> pendingCancel.record
+    val pendingRemoval = removalTarget
+    if (pendingRemoval != null) {
+        val targetRecord = pendingRemoval.record
+        val isCompleted = pendingRemoval is RemovalTarget.RemoveCompleted
+        val dialogTitle =
+            when (pendingRemoval) {
+                is RemovalTarget.CancelActive, is RemovalTarget.CancelPaused -> "Cancel download?"
+                is RemovalTarget.DismissFailed -> "Remove failed download?"
+                is RemovalTarget.RemoveCompleted -> "Remove downloaded game?"
             }
+        val dialogMessage =
+            when (pendingRemoval) {
+                is RemovalTarget.CancelActive, is RemovalTarget.CancelPaused -> {
+                    "Stop downloading ${targetRecord.request.gameName}. Use Pause instead if you want to resume later."
+                }
+
+                is RemovalTarget.DismissFailed -> {
+                    "Remove ${targetRecord.request.gameName} from the Downloads list."
+                }
+
+                is RemovalTarget.RemoveCompleted -> {
+                    "Remove ${targetRecord.request.gameName} from Downloads. Optionally delete its downloaded files from storage."
+                }
+            }
+        val confirmLabel =
+            when (pendingRemoval) {
+                is RemovalTarget.CancelActive, is RemovalTarget.CancelPaused -> "Cancel Download"
+                is RemovalTarget.DismissFailed -> "Remove"
+                is RemovalTarget.RemoveCompleted -> if (deleteFilesChecked) "Delete Files" else "Remove"
+            }
+
         AlertDialog(
-            onDismissRequest = { cancelTarget = null },
-            title = { Text("Cancel download?") },
+            onDismissRequest = { removalTarget = null },
+            title = { Text(dialogTitle) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        text =
-                            "Stop downloading ${targetRecord.request.gameName}. " +
-                                "Use Pause instead if you want to resume later.",
+                        text = dialogMessage,
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.muted,
                     )
@@ -322,17 +397,22 @@ fun DownloadsScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(palette.surface)
-                                .clickable { deleteFilesOnCancel = !deleteFilesOnCancel }
+                                .clickable { deleteFilesChecked = !deleteFilesChecked }
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Checkbox(
-                            checked = deleteFilesOnCancel,
-                            onCheckedChange = { deleteFilesOnCancel = it },
+                            checked = deleteFilesChecked,
+                            onCheckedChange = { deleteFilesChecked = it },
                         )
                         Column(modifier = Modifier.padding(start = 4.dp)) {
                             Text(
-                                text = "Delete downloaded & partial files",
+                                text =
+                                    if (isCompleted) {
+                                        "Also delete game files from storage"
+                                    } else {
+                                        "Delete downloaded & partial files"
+                                    },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
@@ -350,21 +430,23 @@ fun DownloadsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        val shouldDelete = deleteFilesOnCancel
-                        cancelTarget = null
-                        when (pendingCancel) {
-                            is CancelTarget.Active -> onCancelActive(shouldDelete)
-                            is CancelTarget.Paused -> onCancelPaused(pendingCancel.record.id, shouldDelete)
+                        val shouldDelete = deleteFilesChecked
+                        removalTarget = null
+                        when (pendingRemoval) {
+                            is RemovalTarget.CancelActive -> onCancelActive(shouldDelete)
+                            is RemovalTarget.CancelPaused -> onCancelPaused(pendingRemoval.record.id, shouldDelete)
+                            is RemovalTarget.DismissFailed -> onDismissFailed(pendingRemoval.record.id, shouldDelete)
+                            is RemovalTarget.RemoveCompleted -> onRemoveCompleted(pendingRemoval.record.id, shouldDelete)
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
                 ) {
-                    Text("Cancel Download")
+                    Text(confirmLabel)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { cancelTarget = null }) {
-                    Text("Keep Downloading")
+                TextButton(onClick = { removalTarget = null }) {
+                    Text(if (isCompleted) "Keep" else "Keep Downloading")
                 }
             },
         )
@@ -571,6 +653,15 @@ private fun PausedTransferCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (record.currentFile.startsWith("Interrupted")) {
+                        Text(
+                            text = record.currentFile,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.warning,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 StatusPill(
                     text = "$percent% PAUSED",
@@ -629,83 +720,173 @@ private fun PausedTransferCard(
 }
 
 @Composable
-private fun HistoryRow(
+private fun FailedTransferCard(
     record: TransferRecord,
     onRetry: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
     val palette = LocalMaritimePalette.current
-    val (label, fg, bg) =
-        when (record.status) {
-            TransferStatus.COMPLETED -> Triple("READY", palette.success, palette.successSoft)
-            TransferStatus.FAILED -> Triple("FAILED", palette.danger, palette.dangerSoft)
-            TransferStatus.CANCELLED -> Triple("CANCELLED", palette.warning, palette.warningSoft)
-            else -> Triple(record.status.name, palette.muted, palette.surface)
-        }
-
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
-                text = record.request.gameName,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val detail =
-                record.errorMessage ?: buildString {
-                    if (record.downloadedBytes > 0L) {
-                        append(Formatters.formatBytes(record.downloadedBytes))
-                        append(" · ")
-                    }
-                    append(record.request.os.replaceFirstChar(Char::uppercase))
-                    if (record.request.verify) append(" · SHA Verified")
-                }
-            Text(
-                text = detail,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (record.errorMessage != null) palette.danger else palette.muted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Spacer(modifier = Modifier.width(10.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+    BorderedContainer(backgroundColor = palette.surface) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (record.status == TransferStatus.FAILED || record.status == TransferStatus.CANCELLED) {
-                Box(
-                    modifier =
-                        Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(palette.surface)
-                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                            .clickable(onClick = onRetry)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = record.request.gameName,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = record.errorMessage ?: "Transfer interrupted. Tap Retry to resume.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.danger,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                StatusPill(
+                    text = "FAILED",
+                    textColor = palette.danger,
+                    backgroundColor = palette.dangerSoft,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = onRetry,
+                    modifier = Modifier.weight(1f).height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    colors =
+                        ButtonDefaults.buttonColors(
+                            containerColor = palette.primary,
+                            contentColor = palette.onPrimary,
+                        ),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Retry",
-                            tint = palette.primary,
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Text(
-                            text = "Retry",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.primary,
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Retry", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f).height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Remove", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            StatusPill(text = label, textColor = fg, backgroundColor = bg)
+        }
+    }
+}
+
+@Composable
+private fun CompletedTransferCard(
+    record: TransferRecord,
+    onVerify: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val palette = LocalMaritimePalette.current
+    BorderedContainer(backgroundColor = palette.surface) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = record.request.gameName,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val sizePart =
+                        if (record.downloadedBytes > 0L) {
+                            "${Formatters.formatBytes(record.downloadedBytes)} · "
+                        } else {
+                            ""
+                        }
+                    Text(
+                        text = "$sizePart${record.request.os.replaceFirstChar(Char::uppercase)} · ${record.request.branch}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = record.request.installDirectory,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                StatusPill(
+                    text = "READY",
+                    textColor = palette.success,
+                    backgroundColor = palette.successSoft,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onVerify,
+                    modifier = Modifier.weight(1f).height(38.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VerifiedUser,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Verify", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onRemove,
+                    modifier = Modifier.weight(1f).height(38.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Remove", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
     }
 }
@@ -740,7 +921,7 @@ fun DownloadsScreenPreview() {
                                 totalBytes = 1_950_000_000L,
                             ),
                         ),
-                    history =
+                    completed =
                         listOf(
                             TransferRecord(
                                 id = "2",
@@ -756,11 +937,14 @@ fun DownloadsScreenPreview() {
             onRequestAllFilesAccess = {},
             onPauseActive = {},
             onResumePaused = {},
+            onStartQueuedNow = {},
             onCancelActive = {},
             onCancelPaused = { _, _ -> },
             onRetryFailed = {},
+            onDismissFailed = { _, _ -> },
             onRemoveQueued = {},
-            onClearHistory = {},
+            onVerifyCompleted = {},
+            onRemoveCompleted = { _, _ -> },
         )
     }
 }

@@ -5,23 +5,32 @@ import `in`.dragonbra.javasteam.steam.discovery.ServerRecord
 import `in`.dragonbra.javasteam.steam.discovery.SmartCMServerList
 import java.util.ArrayDeque
 
+private const val MAX_WEBSOCKET_CANDIDATES = 5
+
 internal fun buildSteamConnectionCandidates(
     servers: List<ServerRecord>,
     defaultTcp: ServerRecord? = ServerRecord.tryCreateSocketServer(SmartCMServerList.defaultServerNetFilter),
     defaultWebSocket: ServerRecord = ServerRecord.createWebSocketServer(SmartCMServerList.defaultServerWebSocket),
 ): List<ServerRecord> {
     val uniqueServers = servers.distinct()
-    val preferredTcp =
-        uniqueServers.firstOrNull { it.protocolTypes.contains(ProtocolTypes.TCP) }
-            ?: defaultTcp
-    val preferredWebSocket =
-        uniqueServers.firstOrNull { it != preferredTcp && it.protocolTypes.contains(ProtocolTypes.WEB_SOCKET) }
-            ?: defaultWebSocket
+    val webSocketServers =
+        uniqueServers
+            .filter { it.protocolTypes.contains(ProtocolTypes.WEB_SOCKET) }
+            .take(MAX_WEBSOCKET_CANDIDATES)
+    val fallbackTcp =
+        uniqueServers.firstOrNull {
+            !it.protocolTypes.contains(ProtocolTypes.WEB_SOCKET) && it.protocolTypes.contains(ProtocolTypes.TCP)
+        } ?: defaultTcp
 
-    return buildList(2) {
-        preferredTcp?.let(::add)
-        add(preferredWebSocket)
-    }.distinct()
+    return buildList(MAX_WEBSOCKET_CANDIDATES + 2) {
+        addAll(webSocketServers)
+        if (defaultWebSocket !in this) {
+            add(defaultWebSocket)
+        }
+        fallbackTcp?.let { tcp ->
+            if (tcp !in this) add(tcp)
+        }
+    }
 }
 
 internal class SteamConnectionPlan {

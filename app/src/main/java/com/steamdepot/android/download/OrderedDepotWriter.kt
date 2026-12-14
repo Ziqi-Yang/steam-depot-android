@@ -8,8 +8,6 @@ import kotlinx.serialization.json.Json
 import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -49,24 +47,66 @@ class OrderedDepotWriter(
         private const val TAG = "OrderedWriter"
         const val CONFIG_DIR_NAME = ".DepotDownloader"
         const val DEFAULT_MAX_REORDER_BYTES = 48L * 1024L * 1024L
-        private const val COALESCE_WRITE_BYTES = 4 * 1024 * 1024 // 4 MiB per append write
+        private const val COALESCE_WRITE_BYTES = 4 * 1024 * 1024 // 4 MiB per sequential flush batch
         private const val CHECKPOINT_FLUSH_INTERVAL_BYTES = 16L * 1024L * 1024L
+        private const val CHECKPOINT_FLUSH_INTERVAL_MS = 2_000L
+        private const val CHECKPOINT_FLUSH_FILE_BATCH = 200
 
         private val json =
             Json {
                 ignoreUnknownKeys = true
                 encodeDefaults = true
             }
+
+        /**
+         * Reads on-disk `.DepotDownloader/resume_*_v1.json` checkpoints to compute contiguous bytes
+         * already written to disk for crash/restart progress reconciliation.
+         */
+        fun readCheckpointProgressBytes(installDir: File): Long {
+            val configDir = File(installDir, CONFIG_DIR_NAME)
+            if (!configDir.isDirectory) return 0L
+            val files =
+                configDir.listFiles { f ->
+                    f.isFile && f.name.startsWith("resume_") && f.name.endsWith("_v1.json")
+                } ?: return 0L
+            var total = 0L
+            val countedFiles = HashSet<String>()
+            for (cpFile in files) {
+                val cp =
+                    runCatching {
+                        json.decodeFromString<DepotResumeCheckpoint>(cpFile.readText())
+                    }.getOrNull() ?: continue
+                for (rel in cp.completedFiles) {
+                    if (countedFiles.add(rel)) {
+                        val f = File(installDir, rel)
+                        if (f.isFile) total += f.length()
+                    }
+                }
+                for ((rel, offset) in cp.partialFileOffsets) {
+                    if (countedFiles.add(rel)) {
+                        val f = File(installDir, rel)
+                        val diskLen = if (f.isFile) f.length() else 0L
+                        total += minOf(offset, diskLen).coerceAtLeast(0L)
+                    }
+                }
+            }
+            return total
+        }
     }
 
     private val configDir = File(installDir, CONFIG_DIR_NAME).apply { mkdirs() }
     private val checkpointFile = File(configDir, "resume_${depotId}_v1.json")
 
     private val checkpointLock = Any()
+    private val checkpointWriteLock = Any()
     private val completedFiles = LinkedHashSet<String>()
     private val partialOffsets = LinkedHashMap<String, Long>()
     private val bufferedBytes = AtomicLong(0L)
     private val bytesSinceLastCheckpoint = AtomicLong(0L)
+    private val filesSinceLastCheckpoint =
+        java.util.concurrent.atomic
+            .AtomicInteger(0)
+    private val lastCheckpointFlushMs = AtomicLong(0L)
 
     init {
         loadCheckpoint()
@@ -200,15 +240,29 @@ class OrderedDepotWriter(
         markFileCompleted(relativePath)
     }
 
-    fun markFileCompleted(relativePath: String) {
+    fun markFileCompleted(
+        relativePath: String,
+        flushImmediately: Boolean = false,
+    ) {
         synchronized(checkpointLock) {
             completedFiles.add(relativePath)
             partialOffsets.remove(relativePath)
         }
-        saveCheckpoint()
+        if (flushImmediately) {
+            saveCheckpoint()
+        } else {
+            val count = filesSinceLastCheckpoint.incrementAndGet()
+            val now = System.currentTimeMillis()
+            if (count >= CHECKPOINT_FLUSH_FILE_BATCH || now - lastCheckpointFlushMs.get() >= CHECKPOINT_FLUSH_INTERVAL_MS) {
+                filesSinceLastCheckpoint.set(0)
+                saveCheckpoint()
+            }
+        }
     }
 
     fun flushCheckpoint() {
+        filesSinceLastCheckpoint.set(0)
+        bytesSinceLastCheckpoint.set(0L)
         saveCheckpoint()
     }
 
@@ -334,26 +388,36 @@ class OrderedDepotWriter(
     }
 
     private fun saveCheckpoint() {
-        val snapshot =
-            synchronized(checkpointLock) {
-                DepotResumeCheckpoint(
-                    depotId = depotId,
-                    manifestId = manifestId,
-                    completedFiles = completedFiles.toSet(),
-                    partialFileOffsets = partialOffsets.toMap(),
-                )
+        synchronized(checkpointWriteLock) {
+            val snapshot =
+                synchronized(checkpointLock) {
+                    DepotResumeCheckpoint(
+                        depotId = depotId,
+                        manifestId = manifestId,
+                        completedFiles = completedFiles.toSet(),
+                        partialFileOffsets = partialOffsets.toMap(),
+                    )
+                }
+            lastCheckpointFlushMs.set(System.currentTimeMillis())
+            runCatching {
+                configDir.mkdirs()
+                val encoded = json.encodeToString(snapshot)
+                val tmp = File(configDir, "${checkpointFile.name}.tmp")
+                tmp.writeText(encoded)
+                if (!tmp.renameTo(checkpointFile)) {
+                    checkpointFile.writeText(encoded)
+                    tmp.delete()
+                }
+            }.onFailure { error ->
+                AppLog.w(TAG, "Failed to persist resume checkpoint", error)
             }
-        runCatching {
-            val tmp = File(configDir, "${checkpointFile.name}.tmp")
-            tmp.writeText(json.encodeToString(snapshot))
-            if (!tmp.renameTo(checkpointFile)) {
-                checkpointFile.writeText(json.encodeToString(snapshot))
-                tmp.delete()
-            }
-        }.onFailure { error ->
-            AppLog.w(TAG, "Failed to persist resume checkpoint", error)
         }
     }
+
+    private class PendingChunkEntry(
+        val data: ByteArray,
+        val lease: DownloadByteBudget.Lease?,
+    )
 
     inner class SequentialFileWriter(
         private val relativePath: String,
@@ -363,13 +427,15 @@ class OrderedDepotWriter(
         private val executable: Boolean,
     ) : Closeable {
         private val lock = Any()
-        private val pending = TreeMap<Long, ByteArray>()
+        private val pending = TreeMap<Long, PendingChunkEntry>()
         private var raf: RandomAccessFile? = null
-        private var channel: FileChannel? = null
+        private var filePos: Long = -1L
 
         @Volatile
         var writtenOffset: Long = initialOffset
             private set
+
+        fun pendingChunkCount(): Int = synchronized(lock) { pending.size }
 
         /**
          * Suspends if the global out-of-order reorder buffer exceeds [maxReorderBufferBytes],
@@ -383,23 +449,27 @@ class OrderedDepotWriter(
 
         /**
          * Accepts a decrypted, checksum-verified chunk at [chunkOffset] and immediately drains
-         * any newly contiguous prefix sequentially to disk. Returns bytes flushed to disk.
+         * any newly contiguous prefix sequentially to disk via zero-copy gathering writes.
+         * Ownership of [lease] transfers to this writer and is guaranteed to be released once
+         * written to disk, deduplicated, or closed.
          */
         fun submitChunk(
             chunkOffset: Long,
             data: ByteArray,
+            lease: DownloadByteBudget.Lease? = null,
         ): Long {
             var flushedBytes = 0L
             synchronized(lock) {
                 if (chunkOffset < writtenOffset) {
+                    lease?.release()
                     return 0L
                 }
-                val prev = pending.put(chunkOffset, data)
-                if (prev == null) {
-                    bufferedBytes.addAndGet(data.size.toLong())
-                } else {
-                    bufferedBytes.addAndGet((data.size - prev.size).toLong())
+                if (pending.containsKey(chunkOffset)) {
+                    lease?.release()
+                    return 0L
                 }
+                pending[chunkOffset] = PendingChunkEntry(data, lease)
+                bufferedBytes.addAndGet(data.size.toLong())
                 flushedBytes = drainContiguousLocked()
             }
             if (flushedBytes > 0L) {
@@ -432,92 +502,101 @@ class OrderedDepotWriter(
         }
 
         override fun close() {
+            var shouldFlush = false
             synchronized(lock) {
                 runCatching { drainContiguousLocked() }
-                // Release any remaining un-drained out-of-order chunks from buffer accounting
+                // Release any remaining un-drained out-of-order chunks from buffer & budget accounting
                 var released = 0L
-                for (buf in pending.values) {
-                    released += buf.size.toLong()
+                for (entry in pending.values) {
+                    released += entry.data.size.toLong()
+                    entry.lease?.release()
                 }
                 pending.clear()
                 if (released > 0L) {
                     bufferedBytes.addAndGet(-released)
                 }
                 closeChannelLocked()
-                updatePartialOffset(relativePath, writtenOffset)
+                if (writtenOffset < expectedTotalSize && writtenOffset > 0L) {
+                    updatePartialOffset(relativePath, writtenOffset)
+                    shouldFlush = true
+                }
             }
-            saveCheckpoint()
+            if (shouldFlush) {
+                saveCheckpoint()
+            }
         }
 
         private fun drainContiguousLocked(): Long {
             var totalFlushed = 0L
             while (pending.isNotEmpty() && pending.firstKey() == writtenOffset) {
-                val batch = ArrayList<ByteArray>(8)
+                val batch = ArrayList<PendingChunkEntry>(8)
                 var batchSize = 0
                 var cursor = writtenOffset
 
                 while (pending.isNotEmpty() && pending.firstKey() == cursor) {
-                    val nextData = pending[cursor] ?: break
-                    if (batch.isNotEmpty() && batchSize + nextData.size > COALESCE_WRITE_BYTES) {
+                    val nextEntry = pending[cursor] ?: break
+                    if (batch.isNotEmpty() && batchSize + nextEntry.data.size > COALESCE_WRITE_BYTES) {
                         break
                     }
                     pending.remove(cursor)
-                    batch.add(nextData)
-                    batchSize += nextData.size
-                    cursor += nextData.size.toLong()
+                    batch.add(nextEntry)
+                    batchSize += nextEntry.data.size
+                    cursor += nextEntry.data.size.toLong()
                 }
 
                 if (batch.isEmpty()) break
-                val ch = ensureChannelOpenLocked()
-                if (batch.size == 1) {
-                    writeFully(ch, ByteBuffer.wrap(batch[0]), writtenOffset)
-                } else {
-                    val combined = ByteArray(batchSize)
-                    var pos = 0
-                    for (part in batch) {
-                        System.arraycopy(part, 0, combined, pos, part.size)
-                        pos += part.size
+                try {
+                    val file = ensureFileOpenLocked()
+                    writeBatchSequentially(file, batch, writtenOffset)
+                    writtenOffset = cursor
+                    totalFlushed += batchSize.toLong()
+                } finally {
+                    bufferedBytes.addAndGet(-batchSize.toLong())
+                    for (entry in batch) {
+                        entry.lease?.release()
                     }
-                    writeFully(ch, ByteBuffer.wrap(combined), writtenOffset)
                 }
-
-                writtenOffset = cursor
-                totalFlushed += batchSize.toLong()
-                bufferedBytes.addAndGet(-batchSize.toLong())
             }
             return totalFlushed
         }
 
-        private fun ensureChannelOpenLocked(): FileChannel {
-            channel?.let { return it }
+        private fun ensureFileOpenLocked(): RandomAccessFile {
+            raf?.let { return it }
             val opened = RandomAccessFile(targetFile, "rw")
             if (opened.length() != writtenOffset) {
                 opened.setLength(writtenOffset)
             }
-            val ch = opened.channel
-            ch.position(writtenOffset)
+            opened.seek(writtenOffset)
+            filePos = writtenOffset
             raf = opened
-            channel = ch
-            return ch
+            return opened
         }
 
         private fun closeChannelLocked() {
-            runCatching { channel?.close() }
             runCatching { raf?.close() }
-            channel = null
             raf = null
+            filePos = -1L
         }
 
-        private fun writeFully(
-            ch: FileChannel,
-            buf: ByteBuffer,
+        /**
+         * Writes contiguous chunks directly via [RandomAccessFile.write] (Android `IoBridge.write`)
+         * instead of `FileChannel.write(ByteBuffer.wrap(...))`, avoiding OpenJDK/ART's
+         * `sun.nio.ch.Util$BufferCache` ThreadLocal `DirectByteBuffer` leak (115+ MB in Dalvik LOS)
+         * and avoiding any intermediate 4 MiB array copy.
+         */
+        private fun writeBatchSequentially(
+            file: RandomAccessFile,
+            batch: List<PendingChunkEntry>,
             offset: Long,
         ) {
-            var pos = offset
-            while (buf.hasRemaining()) {
-                val written = ch.write(buf, pos)
-                if (written <= 0) break
-                pos += written.toLong()
+            if (filePos != offset) {
+                file.seek(offset)
+                filePos = offset
+            }
+            for (entry in batch) {
+                val bytes = entry.data
+                file.write(bytes, 0, bytes.size)
+                filePos += bytes.size.toLong()
             }
         }
     }

@@ -54,7 +54,7 @@ class SteamClientManager(
     companion object {
         private const val TAG = "SteamClient"
         private val PROTOCOL_TYPES: EnumSet<ProtocolTypes> =
-            EnumSet.of(ProtocolTypes.TCP, ProtocolTypes.WEB_SOCKET)
+            EnumSet.of(ProtocolTypes.WEB_SOCKET, ProtocolTypes.TCP)
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -81,24 +81,24 @@ class SteamClientManager(
             .dispatcher(
                 Dispatcher().apply {
                     maxRequests = 128
-                    maxRequestsPerHost = 32
+                    maxRequestsPerHost = 16
                 },
             ).connectionPool(ConnectionPool(48, 5, TimeUnit.MINUTES))
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
 
     private val connectionFactory =
         IConnectionFactory { configuration, protocolTypes ->
             when {
-                protocolTypes.contains(ProtocolTypes.TCP) -> {
-                    IConnectionFactory.DEFAULT.createConnection(configuration, EnumSet.of(ProtocolTypes.TCP))
-                }
-
                 protocolTypes.contains(ProtocolTypes.WEB_SOCKET) -> {
                     StableWebSocketConnection()
+                }
+
+                protocolTypes.contains(ProtocolTypes.TCP) -> {
+                    IConnectionFactory.DEFAULT.createConnection(configuration, EnumSet.of(ProtocolTypes.TCP))
                 }
 
                 else -> {

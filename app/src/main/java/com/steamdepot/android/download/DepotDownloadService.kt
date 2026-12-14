@@ -9,11 +9,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.steamdepot.android.MainActivity
 import com.steamdepot.android.R
 import com.steamdepot.android.SteamDepotApp
 import com.steamdepot.android.logging.AppLog
+import com.steamdepot.android.steam.ConnectionState
 import com.steamdepot.android.util.Formatters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -29,15 +31,20 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class DownloadCoordinator internal constructor(
     private val serviceLauncher: (action: String, deleteFiles: Boolean) -> Unit,
-    private val pausedStorageFile: File? = null,
+    private val stateStorageFile: File? = null,
+    private val legacyPausedStorageFile: File? = null,
     private val deleteDirectory: (File) -> Unit = { dir -> safeDeleteDownloadDirectory(dir) },
+    private val directoryExists: (File) -> Boolean = { dir -> dir.isDirectory },
+    private val readCheckpointBytes: (File) -> Long = { dir -> OrderedDepotWriter.readCheckpointProgressBytes(dir) },
 ) {
     constructor(context: Context) : this(
         serviceLauncher = { action, deleteFiles ->
@@ -51,16 +58,21 @@ class DownloadCoordinator internal constructor(
                 context.startService(intent)
             }
         },
-        pausedStorageFile = File(context.filesDir, "paused_downloads_v1.json"),
+        stateStorageFile = File(context.filesDir, "downloads_state_v1.json"),
+        legacyPausedStorageFile = File(context.filesDir, "paused_downloads_v1.json"),
     )
 
     companion object {
         private const val TAG = "DownloadCoord"
+        private const val ACTIVE_PERSIST_INTERVAL_MS = 3_000L
+        private const val MAX_COMPLETED_ENTRIES = 50
         private val json =
             Json {
                 ignoreUnknownKeys = true
                 encodeDefaults = true
             }
+
+        private fun targetKey(request: AppDownloadRequest): Pair<Int, String> = request.appId to request.installDirectory
 
         internal fun safeDeleteDownloadDirectory(dir: File) {
             val normalized = runCatching { dir.canonicalFile }.getOrElse { dir.absoluteFile }
@@ -83,10 +95,20 @@ class DownloadCoordinator internal constructor(
         }
     }
 
-    private val _state = MutableStateFlow(DownloadQueueState(paused = loadPersistedPaused()))
+    private val persistLock = Any()
+    private val lastActivePersistMs = AtomicLong(0L)
+    private val _state = MutableStateFlow(loadPersistedState())
     val state: StateFlow<DownloadQueueState> = _state.asStateFlow()
 
+    init {
+        // If cold-start recovery promoted an interrupted active entry to paused, flush recovered state cleanly
+        if (stateStorageFile != null && hasAnyEntries(_state.value)) {
+            persistState()
+        }
+    }
+
     fun enqueue(request: AppDownloadRequest): TransferRecord {
+        val key = targetKey(request)
         val record =
             TransferRecord(
                 id = UUID.randomUUID().toString(),
@@ -94,16 +116,14 @@ class DownloadCoordinator internal constructor(
                 status = TransferStatus.QUEUED,
             )
         _state.update { current ->
-            val filteredPaused =
-                current.paused.filterNot {
-                    it.request.appId == request.appId && it.request.installDirectory == request.installDirectory
-                }
             current.copy(
-                queued = current.queued + record,
-                paused = filteredPaused,
+                queued = current.queued.filterNot { targetKey(it.request) == key } + record,
+                paused = current.paused.filterNot { targetKey(it.request) == key },
+                failed = current.failed.filterNot { targetKey(it.request) == key },
+                completed = current.completed.filterNot { targetKey(it.request) == key },
             )
         }
-        persistPaused()
+        persistState()
         serviceLauncher(DepotDownloadService.ACTION_PROCESS, false)
         return record
     }
@@ -132,10 +152,26 @@ class DownloadCoordinator internal constructor(
             )
         }
         if (resumedRecord != null) {
-            persistPaused()
+            persistState()
             serviceLauncher(DepotDownloadService.ACTION_PROCESS, false)
         }
         return resumedRecord
+    }
+
+    fun startQueuedNow(id: String): Boolean {
+        var found = false
+        _state.update { current ->
+            val target = current.queued.firstOrNull { it.id == id } ?: return@update current
+            found = true
+            current.copy(
+                queued = listOf(target) + current.queued.filterNot { it.id == id },
+            )
+        }
+        if (found) {
+            persistState()
+            serviceLauncher(DepotDownloadService.ACTION_PROCESS, false)
+        }
+        return found
     }
 
     fun cancelActive(deleteFiles: Boolean = true) {
@@ -151,19 +187,11 @@ class DownloadCoordinator internal constructor(
         _state.update { current ->
             val target = current.paused.firstOrNull { it.id == id } ?: return@update current
             removed = target
-            val cancelledRecord =
-                target.copy(
-                    status = TransferStatus.CANCELLED,
-                    bytesPerSecond = 0L,
-                    currentFile = "",
-                    completedAtMs = System.currentTimeMillis(),
-                )
             current.copy(
                 paused = current.paused.filterNot { it.id == id },
-                history = listOf(cancelledRecord) + current.history.take(30),
             )
         }
-        persistPaused()
+        persistState()
         val cancelled = removed ?: return
         if (deleteFiles) {
             deleteDirectory(File(cancelled.request.installDirectory))
@@ -171,21 +199,74 @@ class DownloadCoordinator internal constructor(
     }
 
     fun retryFailed(id: String): TransferRecord? {
-        val target = _state.value.history.firstOrNull { it.id == id } ?: return null
+        var retried: TransferRecord? = null
         _state.update { current ->
-            current.copy(history = current.history.filterNot { it.id == id })
+            val target = current.failed.firstOrNull { it.id == id } ?: return@update current
+            val queuedItem =
+                target.copy(
+                    status = TransferStatus.QUEUED,
+                    request = target.request.copy(verify = true),
+                    bytesPerSecond = 0L,
+                    errorMessage = null,
+                    currentFile = "Retrying from checkpoint...",
+                )
+            retried = queuedItem
+            current.copy(
+                failed = current.failed.filterNot { it.id == id },
+                queued = current.queued + queuedItem,
+            )
         }
+        if (retried != null) {
+            persistState()
+            serviceLauncher(DepotDownloadService.ACTION_PROCESS, false)
+        }
+        return retried
+    }
+
+    fun dismissFailed(
+        id: String,
+        deleteFiles: Boolean = false,
+    ) {
+        var removed: TransferRecord? = null
+        _state.update { current ->
+            val target = current.failed.firstOrNull { it.id == id } ?: return@update current
+            removed = target
+            current.copy(failed = current.failed.filterNot { it.id == id })
+        }
+        persistState()
+        val dismissed = removed ?: return
+        if (deleteFiles) {
+            deleteDirectory(File(dismissed.request.installDirectory))
+        }
+    }
+
+    fun verifyCompleted(id: String): TransferRecord? {
+        val target = _state.value.completed.firstOrNull { it.id == id } ?: return null
         return enqueue(target.request.copy(verify = true))
+    }
+
+    fun removeCompleted(
+        id: String,
+        deleteFiles: Boolean = false,
+    ) {
+        var removed: TransferRecord? = null
+        _state.update { current ->
+            val target = current.completed.firstOrNull { it.id == id } ?: return@update current
+            removed = target
+            current.copy(completed = current.completed.filterNot { it.id == id })
+        }
+        persistState()
+        val target = removed ?: return
+        if (deleteFiles) {
+            deleteDirectory(File(target.request.installDirectory))
+        }
     }
 
     fun removeQueued(id: String) {
         _state.update { current ->
             current.copy(queued = current.queued.filterNot { it.id == id })
         }
-    }
-
-    fun clearHistory() {
-        _state.update { current -> current.copy(history = emptyList()) }
+        persistState()
     }
 
     internal fun takeNextQueued(): TransferRecord? {
@@ -198,13 +279,27 @@ class DownloadCoordinator internal constructor(
                 current.copy(active = next, queued = current.queued.drop(1))
             }
         }
+        if (next != null) {
+            lastActivePersistMs.set(System.currentTimeMillis())
+            persistState()
+        }
         return next
     }
 
     internal fun updateActive(transform: (TransferRecord) -> TransferRecord) {
+        var statusChanged = false
         _state.update { current ->
             val act = current.active ?: return@update current
-            current.copy(active = transform(act))
+            val updated = transform(act)
+            if (updated.status != act.status || updated.activeDepotId != act.activeDepotId) {
+                statusChanged = true
+            }
+            current.copy(active = updated)
+        }
+        val now = System.currentTimeMillis()
+        if (statusChanged || now - lastActivePersistMs.get() >= ACTIVE_PERSIST_INTERVAL_MS) {
+            lastActivePersistMs.set(now)
+            persistState()
         }
     }
 
@@ -219,13 +314,14 @@ class DownloadCoordinator internal constructor(
                     errorMessage = null,
                 )
             pausedRecord = paused
+            val key = targetKey(paused.request)
             current.copy(
                 active = null,
-                paused = listOf(paused) + current.paused.filterNot { it.id == paused.id },
+                paused = listOf(paused) + current.paused.filterNot { it.id == paused.id || targetKey(it.request) == key },
             )
         }
         if (pausedRecord != null) {
-            persistPaused()
+            persistState()
         }
         return pausedRecord
     }
@@ -241,38 +337,190 @@ class DownloadCoordinator internal constructor(
                 act.copy(
                     status = status,
                     progressFraction = if (status == TransferStatus.COMPLETED) 1f else act.progressFraction,
+                    downloadedBytes =
+                        if (status == TransferStatus.COMPLETED && act.totalBytes > 0L) {
+                            act.totalBytes
+                        } else {
+                            act.downloadedBytes
+                        },
                     bytesPerSecond = 0L,
+                    currentFile = if (status == TransferStatus.COMPLETED) "" else act.currentFile,
                     errorMessage = errorMessage,
                     completedAtMs = System.currentTimeMillis(),
                 )
             finishedRecord = finished
-            current.copy(
-                active = null,
-                history = listOf(finished) + current.history.take(30),
-            )
+            val key = targetKey(finished.request)
+            when (status) {
+                TransferStatus.COMPLETED -> {
+                    current.copy(
+                        active = null,
+                        paused = current.paused.filterNot { targetKey(it.request) == key },
+                        failed = current.failed.filterNot { targetKey(it.request) == key },
+                        completed =
+                            (listOf(finished) + current.completed.filterNot { targetKey(it.request) == key })
+                                .take(MAX_COMPLETED_ENTRIES),
+                    )
+                }
+
+                TransferStatus.FAILED -> {
+                    current.copy(
+                        active = null,
+                        failed = listOf(finished) + current.failed.filterNot { targetKey(it.request) == key },
+                    )
+                }
+
+                else -> {
+                    // CANCELLED: cleanly remove without leaving dead history log rows
+                    current.copy(active = null)
+                }
+            }
+        }
+        if (finishedRecord != null) {
+            persistState()
         }
         return finishedRecord
     }
 
-    private fun loadPersistedPaused(): List<TransferRecord> {
-        val file = pausedStorageFile ?: return emptyList()
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            json.decodeFromString<List<TransferRecord>>(file.readText()).map {
-                it.copy(status = TransferStatus.PAUSED, bytesPerSecond = 0L)
+    private fun loadPersistedState(): DownloadQueueState {
+        val file = stateStorageFile
+        if (file != null && file.isFile) {
+            val loaded =
+                runCatching {
+                    json.decodeFromString<PersistedDownloadState>(file.readText())
+                }.getOrNull()
+            if (loaded != null) {
+                return recoverStateOnColdStart(loaded)
             }
-        }.getOrDefault(emptyList())
+        }
+
+        // Seamless migration from Phase 3/4 legacy paused_downloads_v1.json
+        val legacyFile = legacyPausedStorageFile
+        if (legacyFile != null && legacyFile.isFile) {
+            val legacyPaused =
+                runCatching {
+                    json.decodeFromString<List<TransferRecord>>(legacyFile.readText())
+                }.getOrNull()
+            if (legacyPaused != null) {
+                runCatching { legacyFile.delete() }
+                return recoverStateOnColdStart(PersistedDownloadState(paused = legacyPaused))
+            }
+        }
+        return DownloadQueueState()
     }
 
-    private fun persistPaused() {
-        val file = pausedStorageFile ?: return
-        val snapshot = _state.value.paused
-        runCatching {
-            if (snapshot.isEmpty()) {
-                if (file.exists()) file.delete()
+    /**
+     * Recovers persisted transfers when the process starts fresh (after crash, kill, or reboot):
+     * - Any previously `active` transfer is automatically promoted to `paused` so the user
+     *   immediately sees it on DownloadsScreen with Resume/Cancel controls.
+     * - Reconciles paused/failed byte progress with on-disk `.DepotDownloader/resume_*_v1.json`.
+     * - Prunes completed entries whose install folder was deleted externally.
+     */
+    private fun recoverStateOnColdStart(persisted: PersistedDownloadState): DownloadQueueState {
+        val recoveredPaused = mutableListOf<TransferRecord>()
+        val seenKeys = HashSet<Pair<Int, String>>()
+
+        persisted.active?.let { interrupted ->
+            val key = targetKey(interrupted.request)
+            if (seenKeys.add(key)) {
+                recoveredPaused +=
+                    reconcileRecordWithDisk(
+                        interrupted.copy(
+                            status = TransferStatus.PAUSED,
+                            bytesPerSecond = 0L,
+                            errorMessage = null,
+                            currentFile = "Interrupted — tap Resume to continue",
+                        ),
+                    )
+            }
+        }
+
+        for (item in persisted.paused) {
+            val key = targetKey(item.request)
+            if (seenKeys.add(key)) {
+                recoveredPaused +=
+                    reconcileRecordWithDisk(
+                        item.copy(status = TransferStatus.PAUSED, bytesPerSecond = 0L),
+                    )
+            }
+        }
+
+        val recoveredQueued =
+            persisted.queued
+                .filter { seenKeys.add(targetKey(it.request)) }
+                .map { it.copy(status = TransferStatus.QUEUED, bytesPerSecond = 0L) }
+
+        val recoveredFailed =
+            persisted.failed
+                .filter { seenKeys.add(targetKey(it.request)) }
+                .map { reconcileRecordWithDisk(it.copy(status = TransferStatus.FAILED, bytesPerSecond = 0L)) }
+
+        val recoveredCompleted =
+            persisted.completed
+                .filter { seenKeys.add(targetKey(it.request)) }
+                .filter { directoryExists(File(it.request.installDirectory)) }
+                .map { it.copy(status = TransferStatus.COMPLETED, bytesPerSecond = 0L) }
+                .take(MAX_COMPLETED_ENTRIES)
+
+        return DownloadQueueState(
+            active = null,
+            queued = recoveredQueued,
+            paused = recoveredPaused,
+            failed = recoveredFailed,
+            completed = recoveredCompleted,
+        )
+    }
+
+    private fun reconcileRecordWithDisk(record: TransferRecord): TransferRecord {
+        val diskBytes = runCatching { readCheckpointBytes(File(record.request.installDirectory)) }.getOrDefault(0L)
+        if (diskBytes <= record.downloadedBytes) return record
+        val clampedBytes = if (record.totalBytes > 0L) minOf(diskBytes, record.totalBytes) else diskBytes
+        val updatedFraction =
+            if (record.totalBytes > 0L) {
+                (clampedBytes.toFloat() / record.totalBytes.toFloat()).coerceIn(0f, 1f)
             } else {
+                record.progressFraction
+            }
+        return record.copy(
+            downloadedBytes = clampedBytes,
+            progressFraction = updatedFraction,
+        )
+    }
+
+    private fun hasAnyEntries(snapshot: DownloadQueueState): Boolean =
+        snapshot.active != null ||
+            snapshot.queued.isNotEmpty() ||
+            snapshot.paused.isNotEmpty() ||
+            snapshot.failed.isNotEmpty() ||
+            snapshot.completed.isNotEmpty()
+
+    private fun persistState() {
+        val file = stateStorageFile ?: return
+        val snapshot = _state.value
+        synchronized(persistLock) {
+            runCatching {
+                if (!hasAnyEntries(snapshot)) {
+                    if (file.exists()) file.delete()
+                    return
+                }
+                val payload =
+                    PersistedDownloadState(
+                        version = 1,
+                        active = snapshot.active,
+                        queued = snapshot.queued,
+                        paused = snapshot.paused,
+                        failed = snapshot.failed,
+                        completed = snapshot.completed,
+                    )
+                val encoded = json.encodeToString(payload)
                 file.parentFile?.mkdirs()
-                file.writeText(json.encodeToString(snapshot))
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(encoded)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(encoded)
+                    tmp.delete()
+                }
+            }.onFailure { err ->
+                AppLog.w(TAG, "Failed to persist download queue state", err)
             }
         }
     }
@@ -282,6 +530,8 @@ class DepotDownloadService : Service() {
     companion object {
         private const val TAG = "DepotDownloadSvc"
         private const val NOTIFICATION_ID = 4101
+        private const val WAKELOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L // 4 hours safety ceiling
+        private const val LOGIN_WAIT_TIMEOUT_MS = 20_000L
         const val ACTION_PROCESS = "com.steamdepot.android.action.PROCESS_DOWNLOADS"
         const val ACTION_PAUSE_ACTIVE = "com.steamdepot.android.action.PAUSE_ACTIVE"
         const val ACTION_CANCEL_ACTIVE = "com.steamdepot.android.action.CANCEL_ACTIVE"
@@ -297,6 +547,11 @@ class DepotDownloadService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeTransferJob = AtomicReference<Job?>(null)
     private val pendingStopAction = AtomicReference<StopAction?>(null)
+    private val wakeLockGuard = Any()
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    @Volatile
+    private var inForeground: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -330,8 +585,43 @@ class DepotDownloadService : Service() {
     override fun onDestroy() {
         pendingStopAction.compareAndSet(null, StopAction.PAUSE)
         activeTransferJob.getAndSet(null)?.cancel()
+        runCatching {
+            val app = application as? SteamDepotApp
+            app?.container?.downloadCoordinator?.pauseCurrentActive()
+        }
+        releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun acquireWakeLock() {
+        synchronized(wakeLockGuard) {
+            runCatching {
+                val existing = wakeLock
+                if (existing != null && existing.isHeld) return
+                val pm = getSystemService(PowerManager::class.java) ?: return
+                val lock =
+                    pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SteamDepot:DepotTransfer").apply {
+                        setReferenceCounted(false)
+                        acquire(WAKELOCK_TIMEOUT_MS)
+                    }
+                wakeLock = lock
+            }.onFailure { err ->
+                AppLog.w(TAG, "Could not acquire download WakeLock", err)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        synchronized(wakeLockGuard) {
+            runCatching {
+                val existing = wakeLock
+                if (existing != null && existing.isHeld) {
+                    existing.release()
+                }
+                wakeLock = null
+            }
+        }
     }
 
     private fun handleStopRequest(action: StopAction) {
@@ -370,13 +660,18 @@ class DepotDownloadService : Service() {
         val coordinator = app.container.downloadCoordinator
         val next = coordinator.takeNextQueued()
         if (next == null) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            releaseWakeLock()
+            if (inForeground) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                inForeground = false
+            }
             stopSelf()
             return
         }
 
         val job =
             serviceScope.launch {
+                acquireWakeLock()
                 try {
                     runSingleTransfer(app, next)
                 } finally {
@@ -408,12 +703,29 @@ class DepotDownloadService : Service() {
             return
         }
 
+        // Wait cleanly for silent Steam session restore if user tapped Resume right after cold launch
         if (!clientManager.isLoggedIn) {
-            coordinator.finishActive(
-                status = TransferStatus.FAILED,
-                errorMessage = "Not signed into Steam. Sign in and retry.",
-            )
-            return
+            val hasSession =
+                container.sessionStore.hasSavedSessionSync() || container.sessionStore.resolveHasSavedSession()
+            if (hasSession) {
+                coordinator.updateActive { current ->
+                    current.copy(
+                        status = TransferStatus.PREPARING,
+                        currentFile = "Reconnecting to Steam...",
+                    )
+                }
+                container.authManager.resumeSavedSession(silent = true)
+                withTimeoutOrNull(LOGIN_WAIT_TIMEOUT_MS) {
+                    clientManager.connectionState.first { it == ConnectionState.LOGGED_IN }
+                }
+            }
+            if (!clientManager.isLoggedIn) {
+                coordinator.finishActive(
+                    status = TransferStatus.FAILED,
+                    errorMessage = "Not signed into Steam. Sign in and retry.",
+                )
+                return
+            }
         }
 
         val settings = container.storageManager.settings.first()
@@ -532,6 +844,7 @@ class DepotDownloadService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        inForeground = true
     }
 
     private fun updateNotification(

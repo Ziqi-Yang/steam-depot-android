@@ -43,15 +43,29 @@ data class TransferRecord(
     val completedAtMs: Long = 0L,
 )
 
+@Serializable
+data class PersistedDownloadState(
+    val version: Int = 1,
+    val active: TransferRecord? = null,
+    val queued: List<TransferRecord> = emptyList(),
+    val paused: List<TransferRecord> = emptyList(),
+    val failed: List<TransferRecord> = emptyList(),
+    val completed: List<TransferRecord> = emptyList(),
+)
+
 data class DownloadQueueState(
     val active: TransferRecord? = null,
     val queued: List<TransferRecord> = emptyList(),
     val paused: List<TransferRecord> = emptyList(),
-    val history: List<TransferRecord> = emptyList(),
+    val failed: List<TransferRecord> = emptyList(),
+    val completed: List<TransferRecord> = emptyList(),
 ) {
     val activeCount: Int
         get() = (if (active != null) 1 else 0) + queued.size
 
     val pausedCount: Int
         get() = paused.size
+
+    val badgeCount: Int
+        get() = activeCount + pausedCount + failed.size
 }

@@ -52,7 +52,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.steamdepot.android.AppContainer
-import com.steamdepot.android.logging.AppLog
 import com.steamdepot.android.steam.AuthState
 import com.steamdepot.android.storage.StorageSettings
 import com.steamdepot.android.ui.detail.GameDetailScreen
@@ -88,7 +87,6 @@ fun SteamDepotRoot(container: AppContainer) {
     val librarySyncProgress by container.libraryRepository.syncProgress.collectAsStateWithLifecycle()
     val downloadState by container.downloadCoordinator.state.collectAsStateWithLifecycle()
     val storageSettings by container.storageManager.settings.collectAsStateWithLifecycle(initialValue = StorageSettings())
-    val logs by AppLog.entries.collectAsStateWithLifecycle()
 
     var hasAllFilesAccess by remember { mutableStateOf(container.storageManager.hasAllFilesAccess()) }
     var resumeTrigger by rememberSaveable { mutableIntStateOf(0) }
@@ -166,7 +164,7 @@ fun SteamDepotRoot(container: AppContainer) {
             if (showBottomBar) {
                 MaritimeBottomBar(
                     currentRoute = currentRoute,
-                    activeDownloadsCount = downloadState.activeCount,
+                    activeDownloadsCount = downloadState.badgeCount,
                     onSelect = { target ->
                         if (target != currentRoute) {
                             navController.navigate(target) {
@@ -284,13 +282,23 @@ fun SteamDepotRoot(container: AppContainer) {
                         onRequestAllFilesAccess = openAllFilesSettings,
                         onPauseActive = { container.downloadCoordinator.pauseActive() },
                         onResumePaused = { container.downloadCoordinator.resumePaused(it) },
+                        onStartQueuedNow = { container.downloadCoordinator.startQueuedNow(it) },
                         onCancelActive = { deleteFiles -> container.downloadCoordinator.cancelActive(deleteFiles) },
                         onCancelPaused = { id, deleteFiles ->
                             container.downloadCoordinator.cancelPaused(id, deleteFiles)
                         },
                         onRetryFailed = { container.downloadCoordinator.retryFailed(it) },
+                        onDismissFailed = { id, deleteFiles ->
+                            container.downloadCoordinator.dismissFailed(id, deleteFiles)
+                        },
                         onRemoveQueued = { container.downloadCoordinator.removeQueued(it) },
-                        onClearHistory = { container.downloadCoordinator.clearHistory() },
+                        onVerifyCompleted = { container.downloadCoordinator.verifyCompleted(it) },
+                        onRemoveCompleted = { id, deleteFiles ->
+                            container.downloadCoordinator.removeCompleted(id, deleteFiles)
+                            if (deleteFiles) {
+                                scope.launch { container.libraryRepository.refreshLocalStatusBadges() }
+                            }
+                        },
                     )
                 }
 
@@ -303,7 +311,6 @@ fun SteamDepotRoot(container: AppContainer) {
                         externalStorageRootPath = externalStorageRoot,
                         suggestedDownloadRoots = suggestedDownloadRoots,
                         hasAllFilesAccess = hasAllFilesAccess,
-                        logs = logs,
                         listSubdirectories = container.storageManager::listSubdirectories,
                         onSignIn = { navController.navigate(Routes.SIGN_IN) },
                         onSignOut = {
@@ -331,7 +338,6 @@ fun SteamDepotRoot(container: AppContainer) {
                         onResetCdnCache = {
                             container.storageManager.resetCdnProbeCache()
                         },
-                        onClearLogs = { AppLog.clear() },
                     )
                 }
             }
