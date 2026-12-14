@@ -495,6 +495,9 @@ fun SteamDepotRoot(
                                         onSetLibraryViewMode = { mode ->
                                             scope.launch { container.storageManager.setLibraryViewMode(mode) }
                                         },
+                                        onSetDetailCoverExpanded = { expanded ->
+                                            scope.launch { container.storageManager.setDetailCoverExpanded(expanded) }
+                                        },
                                         onResetCdnCache = {
                                             container.storageManager.resetCdnProbeCache()
                                         },
@@ -538,12 +541,16 @@ fun SteamDepotRoot(
             ) {
                 GameDetailScreen(
                     state = detailState,
+                    isHeroExpanded = storageSettings.detailCoverExpanded,
                     hasAllFilesAccess = hasAllFilesAccess,
                     defaultDownloadRootPath = resolvedDownloadRoot,
                     externalStorageRootPath = externalStorageRoot,
                     listSubdirectories = container.storageManager::listSubdirectories,
                     onRequestAllFilesAccess = openAllFilesSettings,
                     onBack = { navController.popBackStack() },
+                    onSetHeroExpanded = { expanded ->
+                        scope.launch { container.storageManager.setDetailCoverExpanded(expanded) }
+                    },
                     onForceRefresh = { detailVm.loadAll(forceRefresh = true) },
                     onSelectOs = detailVm::selectOs,
                     onSelectBranch = detailVm::selectBranch,
@@ -562,6 +569,26 @@ fun SteamDepotRoot(
                             navController.popBackStack()
                         }
                     },
+                    onOpenDownloads = {
+                        selectedTab = MainTab.DOWNLOADS
+                        navController.popBackStack()
+                    },
+                    onVerifyInstallation = { copy -> detailVm.verifyInstallation(copy) },
+                    onDeleteInstallation = detailVm::deleteInstallation,
+                    onPauseActive = detailVm::pauseActiveTransfer,
+                    onResumePaused = { recordId ->
+                        if (detailVm.resumePausedTransfer(recordId)) {
+                            selectedTab = MainTab.DOWNLOADS
+                            navController.popBackStack()
+                        }
+                    },
+                    onRetryFailed = { recordId ->
+                        if (detailVm.retryFailedTransfer(recordId)) {
+                            selectedTab = MainTab.DOWNLOADS
+                            navController.popBackStack()
+                        }
+                    },
+                    onRemoveQueued = detailVm::removeQueuedTransfer,
                     onBindSaveTreeUri = detailVm::bindSaveTreeUri,
                     onResetSaveFolder = detailVm::resetSaveFolderToDefault,
                     onPullCloudSaves = detailVm::pullAllCloudSaves,

@@ -40,6 +40,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 data class VerificationProgress(
     val recordId: String,
+    val appId: Int = 0,
+    val installDirectory: String = "",
     val gameName: String,
     val fraction: Float = 0f,
     val currentFile: String = "",
@@ -48,6 +50,8 @@ data class VerificationProgress(
 data class VerificationOutcome(
     val id: Long = System.nanoTime(),
     val recordId: String,
+    val appId: Int = 0,
+    val installDirectory: String = "",
     val gameName: String,
     val allIntact: Boolean,
     val message: String,
@@ -103,7 +107,8 @@ class DownloadCoordinator internal constructor(
                 encodeDefaults = true
             }
 
-        private fun targetKey(request: AppDownloadRequest): Pair<Int, String> = request.appId to request.installDirectory
+        private fun targetKey(request: AppDownloadRequest): Pair<Int, String> =
+            request.appId to InstalledGameInspector.normalizePath(request.installDirectory)
 
         internal fun safeDeleteDownloadDirectory(dir: File) {
             val normalized = runCatching { dir.canonicalFile }.getOrElse { dir.absoluteFile }
@@ -295,18 +300,32 @@ class DownloadCoordinator internal constructor(
      */
     fun verifyCompleted(id: String): Boolean {
         val target = _state.value.completed.firstOrNull { it.id == id } ?: return false
+        return verifyInstallation(request = target.request, recordId = target.id)
+    }
+
+    /**
+     * Verifies any installed game folder in-place (whether tracked in `completed` or discovered
+     * directly on disk). Only starts a repair download if damaged or missing files are found.
+     */
+    fun verifyInstallation(
+        request: AppDownloadRequest,
+        recordId: String = "install:${request.appId}:${InstalledGameInspector.normalizePath(request.installDirectory)}",
+    ): Boolean {
         val executor = verifyExecutor
         if (executor == null) {
-            enqueue(target.request.copy(verify = true))
+            enqueue(request.copy(verify = true))
             return true
         }
         if (verificationJob?.isActive == true) {
             return false
         }
+        val normalizedDir = InstalledGameInspector.normalizePath(request.installDirectory)
         _activeVerification.value =
             VerificationProgress(
-                recordId = target.id,
-                gameName = target.request.gameName,
+                recordId = recordId,
+                appId = request.appId,
+                installDirectory = normalizedDir,
+                gameName = request.gameName,
                 fraction = 0f,
                 currentFile = "Checking files...",
             )
@@ -314,11 +333,13 @@ class DownloadCoordinator internal constructor(
             coordinatorScope.launch {
                 try {
                     val result =
-                        executor(target.request) { fraction, currentFile ->
+                        executor(request) { fraction, currentFile ->
                             _activeVerification.value =
                                 VerificationProgress(
-                                    recordId = target.id,
-                                    gameName = target.request.gameName,
+                                    recordId = recordId,
+                                    appId = request.appId,
+                                    installDirectory = normalizedDir,
+                                    gameName = request.gameName,
                                     fraction = fraction,
                                     currentFile = currentFile,
                                 )
@@ -327,41 +348,73 @@ class DownloadCoordinator internal constructor(
                     if (result.damagedOrMissingFiles == 0) {
                         _verificationOutcome.value =
                             VerificationOutcome(
-                                recordId = target.id,
-                                gameName = target.request.gameName,
+                                recordId = recordId,
+                                appId = request.appId,
+                                installDirectory = normalizedDir,
+                                gameName = request.gameName,
                                 allIntact = true,
-                                message = "${target.request.gameName} verified — all ${result.intactFiles} files intact",
+                                message = "${request.gameName} verified — all ${result.intactFiles} files intact",
                             )
                     } else {
                         val repairSize =
                             if (result.bytesToRepair > 0L) " (${Formatters.formatBytes(result.bytesToRepair)})" else ""
                         _verificationOutcome.value =
                             VerificationOutcome(
-                                recordId = target.id,
-                                gameName = target.request.gameName,
+                                recordId = recordId,
+                                appId = request.appId,
+                                installDirectory = normalizedDir,
+                                gameName = request.gameName,
                                 allIntact = false,
                                 message =
                                     "Found ${result.damagedOrMissingFiles} damaged/missing file(s) in " +
-                                        "${target.request.gameName}$repairSize — repairing now",
+                                        "${request.gameName}$repairSize — repairing now",
                             )
-                        enqueue(target.request.copy(verify = true))
+                        enqueue(request.copy(verify = true))
                     }
                 } catch (e: CancellationException) {
                     _activeVerification.value = null
                     throw e
                 } catch (e: Exception) {
-                    AppLog.w(TAG, "In-place verification failed for ${target.request.gameName}", e)
+                    AppLog.w(TAG, "In-place verification failed for ${request.gameName}", e)
                     _activeVerification.value = null
                     _verificationOutcome.value =
                         VerificationOutcome(
-                            recordId = target.id,
-                            gameName = target.request.gameName,
+                            recordId = recordId,
+                            appId = request.appId,
+                            installDirectory = normalizedDir,
+                            gameName = request.gameName,
                             allIntact = false,
-                            message = e.message ?: "Verification failed for ${target.request.gameName}.",
+                            message = e.message ?: "Verification failed for ${request.gameName}.",
                         )
                 }
             }
         return true
+    }
+
+    /**
+     * Removes any download records matching `(appId, installDirectory)` and deletes the directory
+     * from storage. Other platform copies of the same game in separate folders are left untouched.
+     */
+    fun deleteInstallation(
+        appId: Int,
+        installDirectory: String,
+    ) {
+        val key = appId to InstalledGameInspector.normalizePath(installDirectory)
+        val active = _state.value.active
+        if (active != null && targetKey(active.request) == key) {
+            cancelActive(deleteFiles = true)
+            return
+        }
+        _state.update { current ->
+            current.copy(
+                queued = current.queued.filterNot { targetKey(it.request) == key },
+                paused = current.paused.filterNot { targetKey(it.request) == key },
+                failed = current.failed.filterNot { targetKey(it.request) == key },
+                completed = current.completed.filterNot { targetKey(it.request) == key },
+            )
+        }
+        persistState()
+        deleteDirectory(File(installDirectory))
     }
 
     fun removeCompleted(

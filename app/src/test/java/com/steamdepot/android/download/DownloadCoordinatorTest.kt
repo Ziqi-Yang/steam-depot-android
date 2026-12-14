@@ -331,4 +331,99 @@ class DownloadCoordinatorTest {
         )
         assertEquals(DepotDownloadService.ACTION_PROCESS to false, actions.last())
     }
+
+    @Test
+    fun `deleteInstallation removes only matching directory and leaves sibling platform copies intact`() {
+        val deletedDirs = mutableListOf<File>()
+        val winDir = File(tempFolder.root, "games/Hollow_Knight").apply { mkdirs() }
+        val linuxDir = File(tempFolder.root, "games/Hollow_Knight_linux").apply { mkdirs() }
+
+        val coordinator =
+            DownloadCoordinator(
+                serviceLauncher = { _, _ -> },
+                stateStorageFile = null,
+                deleteDirectory = { dir -> deletedDirs += dir },
+            )
+
+        coordinator.enqueue(
+            AppDownloadRequest(
+                appId = 367520,
+                gameName = "Hollow Knight",
+                installDirectory = winDir.absolutePath,
+                os = "windows",
+                depotIds = listOf(367521),
+            ),
+        )
+        coordinator.takeNextQueued()
+        coordinator.finishActive(TransferStatus.COMPLETED)
+
+        coordinator.enqueue(
+            AppDownloadRequest(
+                appId = 367520,
+                gameName = "Hollow Knight",
+                installDirectory = linuxDir.absolutePath,
+                os = "linux",
+                depotIds = listOf(367523),
+            ),
+        )
+        coordinator.takeNextQueued()
+        coordinator.finishActive(TransferStatus.COMPLETED)
+
+        assertEquals(2, coordinator.state.value.completed.size)
+
+        coordinator.deleteInstallation(appId = 367520, installDirectory = winDir.absolutePath)
+
+        assertEquals(1, coordinator.state.value.completed.size)
+        assertEquals(
+            linuxDir.absolutePath,
+            coordinator.state.value.completed
+                .single()
+                .request.installDirectory,
+        )
+        assertEquals(listOf(winDir.absolutePath), deletedDirs.map { it.absolutePath })
+    }
+
+    @Test
+    fun `verifyInstallation verifies disk-discovered folder without completed record and reports appId`() {
+        val actions = mutableListOf<Pair<String, Boolean>>()
+        val coordinator =
+            DownloadCoordinator(
+                serviceLauncher = { action, delete -> actions += action to delete },
+                stateStorageFile = null,
+                verifyExecutor = { _, onProgress ->
+                    onProgress(0.5f, "Mewgenics.exe")
+                    VerifyResult(
+                        totalFiles = 3,
+                        intactFiles = 3,
+                        damagedOrMissingFiles = 0,
+                        bytesToRepair = 0L,
+                    )
+                },
+            )
+
+        val request =
+            AppDownloadRequest(
+                appId = 686060,
+                gameName = "Mewgenics",
+                installDirectory = "/tmp/Mewgenics/",
+                os = "windows",
+                depotIds = listOf(686061),
+            )
+        assertTrue(coordinator.verifyInstallation(request))
+
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (
+            (coordinator.activeVerification.value != null || coordinator.verificationOutcome.value == null) &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(15L)
+        }
+
+        val outcome = coordinator.verificationOutcome.value
+        assertNotNull(outcome)
+        assertEquals(686060, outcome!!.appId)
+        assertEquals("/tmp/Mewgenics", outcome.installDirectory)
+        assertTrue(outcome.allIntact)
+        assertTrue(actions.isEmpty())
+    }
 }

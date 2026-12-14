@@ -15,6 +15,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.documentfile.provider.DocumentFile
+import com.steamdepot.android.library.GameDetails
 import com.steamdepot.android.util.Formatters
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -88,6 +89,7 @@ data class StorageSettings(
     val useDynamicColor: Boolean = false,
     val amoledDark: Boolean = false,
     val libraryViewMode: LibraryViewMode = LibraryViewMode.GRID,
+    val detailCoverExpanded: Boolean = true,
     val saveBindings: Map<Int, SaveFolderBinding> = emptyMap(),
 )
 
@@ -105,6 +107,7 @@ class StorageManager(
         private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("use_dynamic_color")
         private val KEY_AMOLED_DARK = booleanPreferencesKey("amoled_dark")
         private val KEY_LIBRARY_VIEW_MODE = stringPreferencesKey("library_view_mode")
+        private val KEY_DETAIL_COVER_EXPANDED = booleanPreferencesKey("detail_cover_expanded")
         private val KEY_SAVE_BINDINGS = stringPreferencesKey("save_bindings_json")
 
         val DOWNLOAD_REGION_OPTIONS: List<DownloadRegionOption> =
@@ -173,6 +176,7 @@ class StorageManager(
                 useDynamicColor = prefs[KEY_DYNAMIC_COLOR] ?: false,
                 amoledDark = prefs[KEY_AMOLED_DARK] ?: false,
                 libraryViewMode = LibraryViewMode.fromStorageKey(prefs[KEY_LIBRARY_VIEW_MODE]),
+                detailCoverExpanded = prefs[KEY_DETAIL_COVER_EXPANDED] ?: true,
                 saveBindings = parsedBindings,
             )
         }
@@ -309,11 +313,7 @@ class StorageManager(
         appId: Int,
         gameName: String,
         downloadedDirNames: Set<String>,
-    ): Boolean {
-        if (downloadedDirNames.isEmpty()) return false
-        val sanitized = Formatters.sanitizeDirectoryName(gameName, fallback = "app_$appId")
-        return sanitized in downloadedDirNames || "app_$appId" in downloadedDirNames
-    }
+    ): Boolean = isGameDownloadedInDirSet(appId, gameName, downloadedDirNames)
 
     fun readStorageStats(path: String): StorageVolumeStats? =
         runCatching {
@@ -416,6 +416,12 @@ class StorageManager(
     suspend fun setLibraryViewMode(mode: LibraryViewMode) {
         context.settingsDataStore.edit { prefs ->
             prefs[KEY_LIBRARY_VIEW_MODE] = mode.storageKey
+        }
+    }
+
+    suspend fun setDetailCoverExpanded(expanded: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_DETAIL_COVER_EXPANDED] = expanded
         }
     }
 
@@ -610,6 +616,18 @@ data class LocalSaveFile(
  * Safely deletes [relativePath] inside [rootDir], blocking path traversal (`..`) and pruning
  * empty parent subdirectories up to (never including) [rootDir].
  */
+internal fun isGameDownloadedInDirSet(
+    appId: Int,
+    gameName: String,
+    downloadedDirNames: Set<String>,
+): Boolean {
+    if (downloadedDirNames.isEmpty()) return false
+    val sanitized = Formatters.sanitizeDirectoryName(gameName, fallback = "app_$appId")
+    return sanitized in downloadedDirNames ||
+        "app_$appId" in downloadedDirNames ||
+        GameDetails.CANONICAL_PLATFORMS.any { os -> "${sanitized}_$os" in downloadedDirNames }
+}
+
 internal fun scanNonEmptyDirNamesIn(gamesDirs: List<File>): Set<String> {
     val result = HashSet<String>()
     for (gamesDir in gamesDirs) {

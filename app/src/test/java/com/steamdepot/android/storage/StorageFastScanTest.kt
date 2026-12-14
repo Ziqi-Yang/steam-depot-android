@@ -57,4 +57,13 @@ class StorageFastScanTest {
         assertEquals(0.75f, stats.usedFraction, 0.001f)
         assertTrue(StorageVolumeStats(freeBytes = 0L, totalBytes = 0L).usedFraction == 0f)
     }
+
+    @Test
+    fun `detailCoverExpanded defaults to true and platform-suffixed folders match local scan`() {
+        assertTrue(StorageSettings().detailCoverExpanded)
+        val dirs = setOf("Hollow_Knight_linux", "Project_Zomboid")
+        assertTrue(isGameDownloadedInDirSet(367520, "Hollow Knight", dirs))
+        assertTrue(isGameDownloadedInDirSet(108600, "Project Zomboid", dirs))
+        assertFalse(isGameDownloadedInDirSet(686060, "Mewgenics", dirs))
+    }
 }

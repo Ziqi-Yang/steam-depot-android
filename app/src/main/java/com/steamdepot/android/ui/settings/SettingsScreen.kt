@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Security
@@ -101,6 +102,7 @@ fun SettingsScreen(
     onSetUseDynamicColor: (Boolean) -> Unit,
     onSetAmoledDark: (Boolean) -> Unit,
     onSetLibraryViewMode: (LibraryViewMode) -> Unit,
+    onSetDetailCoverExpanded: (Boolean) -> Unit,
     onResetCdnCache: () -> Unit,
     onClearMetadataCache: () -> Unit,
 ) {
@@ -246,7 +248,7 @@ fun SettingsScreen(
         // APPEARANCE Group (Artboard 06)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SectionLabel("Appearance", modifier = Modifier.padding(horizontal = 4.dp))
-            val appearanceCount = if (supportsDynamicColor) 3 else 2
+            val appearanceCount = if (supportsDynamicColor) 4 else 3
             var rowIdx = 0
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 val amoledNote = if (storageSettings.amoledDark) "AMOLED Black On" else "AMOLED Black Off"
@@ -282,7 +284,7 @@ fun SettingsScreen(
                     iconBg = colors.surfaceContainer,
                     title = "Library Layout",
                     subtitle = "Poster Grid or Compact List",
-                    shape = groupedCardShape(rowIdx, appearanceCount),
+                    shape = groupedCardShape(rowIdx++, appearanceCount),
                     onClick = {
                         val next =
                             if (storageSettings.libraryViewMode == LibraryViewMode.GRID) {
@@ -295,6 +297,22 @@ fun SettingsScreen(
                     trailing = {
                         TonalPillLabel(storageSettings.libraryViewMode.label)
                     },
+                )
+
+                SettingsToggleRow(
+                    icon = Icons.Rounded.Image,
+                    iconTint = colors.onSurface,
+                    iconBg = colors.surfaceContainer,
+                    title = "Game Detail Cover Banner",
+                    subtitle =
+                        if (storageSettings.detailCoverExpanded) {
+                            "Show large hero artwork header on game pages"
+                        } else {
+                            "Use compact title header on game pages"
+                        },
+                    shape = groupedCardShape(rowIdx, appearanceCount),
+                    checked = storageSettings.detailCoverExpanded,
+                    onCheckedChange = onSetDetailCoverExpanded,
                 )
             }
         }

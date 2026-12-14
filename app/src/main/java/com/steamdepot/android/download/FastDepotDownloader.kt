@@ -1,5 +1,7 @@
 package com.steamdepot.android.download
 
+import com.steamdepot.android.library.DepotInfo
+import com.steamdepot.android.library.GameDetails
 import com.steamdepot.android.library.SteamLibraryRepository
 import com.steamdepot.android.logging.AppLog
 import com.steamdepot.android.steam.SteamClientManager
@@ -85,6 +87,24 @@ class FastDepotDownloader(
         private const val HOST_STATS_LOG_INTERVAL_MS = 15_000L
         private const val SMALL_FILE_DISK_WRITERS = 4
         private val depotKeyCache = ConcurrentHashMap<Pair<Int, Int>, ByteArray>()
+
+        internal fun selectDepotsForRequest(
+            details: GameDetails,
+            request: AppDownloadRequest,
+        ): List<DepotInfo> {
+            val requestedSet = request.depotIds.toSet()
+            if (requestedSet.isNotEmpty()) {
+                return details.depots.filter { it.depotId in requestedSet }
+            }
+            val available = details.availablePlatforms
+            val targetOs = request.os.trim().lowercase()
+            if (available.isNotEmpty() && targetOs !in available) {
+                throw IOException(
+                    "${details.name} does not support $targetOs (available: ${available.joinToString(", ")}).",
+                )
+            }
+            return details.depots.filter { it.matchesOs(targetOs) }
+        }
     }
 
     private data class ResolvedDepot(
@@ -1305,13 +1325,7 @@ class FastDepotDownloader(
             return request.depotIds.zip(request.manifestIds)
         }
         val details = libraryRepository.fetchGameDetails(request.appId, forceRefresh = false)
-        val requestedSet = request.depotIds.toSet()
-        val matching =
-            if (requestedSet.isNotEmpty()) {
-                details.depots.filter { it.depotId in requestedSet }
-            } else {
-                details.depots.filter { it.matchesOs(request.os) }
-            }
+        val matching = selectDepotsForRequest(details, request)
 
         return matching.mapNotNull { depot ->
             val gid = depot.manifestForBranch(branch) ?: return@mapNotNull null

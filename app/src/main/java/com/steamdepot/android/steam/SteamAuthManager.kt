@@ -221,6 +221,14 @@ class SteamAuthManager(
         ) {
             AppLog.d(TAG, "App resumed during ${current::class.simpleName}; waking auth poll")
             wakePollSignal.trySend(Unit)
+            return
+        }
+        if (current is AuthState.LoggedIn && !clientManager.isLoggedIn) {
+            AppLog.i(TAG, "App resumed while Steam CM disconnected; triggering silent reconnect")
+            scheduleSilentReconnect()
+        } else if (current is AuthState.Idle && !clientManager.isLoggedIn && sessionStore.hasSavedSessionSync()) {
+            AppLog.i(TAG, "App resumed with saved session while idle; resuming Steam session")
+            resumeSavedSession(silent = true)
         }
     }
 
