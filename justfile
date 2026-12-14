@@ -6,6 +6,25 @@ avd := "pixel7_api37"
 build:
     ./gradlew assembleDebug
 
+# Build signed release APKs (universal, arm64-v8a, armeabi-v7a) and SHA256SUMS.txt
+release:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ./gradlew assembleRelease
+    version=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)
+    out_dir="build/release/v${version}"
+    rm -rf "$out_dir"
+    mkdir -p "$out_dir"
+    cp "app/build/outputs/apk/release/app-universal-release.apk" "$out_dir/steam-depot-v${version}-universal.apk"
+    cp "app/build/outputs/apk/release/app-arm64-v8a-release.apk" "$out_dir/steam-depot-v${version}-arm64-v8a.apk"
+    cp "app/build/outputs/apk/release/app-armeabi-v7a-release.apk" "$out_dir/steam-depot-v${version}-armeabi-v7a.apk"
+    apksigner_bin=$(ls -1 "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner | sort -V | tail -n 1)
+    for apk in "$out_dir"/*.apk; do
+        "$apksigner_bin" verify --print-certs "$apk"
+    done
+    (cd "$out_dir" && sha256sum "steam-depot-v${version}"-*.apk > SHA256SUMS.txt)
+    ls -lh "$out_dir"
+
 # Run JVM unit tests
 test:
     ./gradlew testDebugUnitTest

@@ -8,12 +8,13 @@
 
 Pull PC game depots directly into shared Android storage (for Winlator, GameNative, PC transfers, or archival) and inspect, back up, pull, and push Steam Cloud saves—connecting directly to official Steam3 servers with zero third-party backend.
 
+[![Latest Release](https://img.shields.io/github/v/release/Ziqi-Yang/steam-depot-android?style=flat-square&logo=github)](https://github.com/Ziqi-Yang/steam-depot-android/releases/latest)
 [![Platform](https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.2-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
 [![JavaSteam](https://img.shields.io/badge/Steam3-JavaSteam%201.8.0-1B2838?style=flat-square&logo=steam&logoColor=white)](https://github.com/Longi94/JavaSteam)
 
-[Features](#features) · [Screenshots](#screenshots) · [Architecture](#architecture) · [Build from Source](#building-from-source) · [Permissions](#permissions) · [Disclaimer](#disclaimer)
+[Download](#download) · [Features](#features) · [Screenshots](#screenshots) · [Architecture](#architecture) · [Build from Source](#building-from-source) · [Permissions](#permissions) · [Disclaimer](#disclaimer)
 
 </div>
 
@@ -169,6 +170,18 @@ By default, Steam Depot writes into shared storage under `Download/SteamDepot` (
 
 ---
 
+## Download
+
+Pre-built signed APKs are published on the [**GitHub Releases**](https://github.com/Ziqi-Yang/steam-depot-android/releases/latest) page (requires **Android 8.0 / API 26+**):
+
+- **`arm64-v8a`** — Recommended for modern 64-bit ARM Android phones and tablets.
+- **`armeabi-v7a`** — For older 32-bit ARM Android devices.
+- **`universal`** — Works on all supported Android architectures (including x86/x86_64 emulators & Chromebooks).
+
+Verify downloads against the attached `SHA256SUMS.txt` file if desired.
+
+---
+
 ## Building from Source
 
 ### Prerequisites
@@ -180,11 +193,14 @@ By default, Steam Depot writes into shared storage under `Download/SteamDepot` (
 
 ```bash
 # Clone the repository
-git clone https://github.com/<your-username>/steam-depot-android.git
+git clone https://github.com/Ziqi-Yang/steam-depot-android.git
 cd steam-depot-android
 
 # Build debug APK
 ./gradlew assembleDebug          # or: just build
+
+# Build signed release APKs (requires keystore.properties or STEAM_DEPOT_KEYSTORE_* env vars)
+./gradlew assembleRelease        # or: just release
 
 # Run JVM unit tests
 ./gradlew testDebugUnitTest      # or: just test
@@ -196,7 +212,7 @@ ktlint "app/src/**/*.kt"         # or: just lint / just format
 just run
 ```
 
-The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
+The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`. Signed release APKs and `SHA256SUMS.txt` are staged in `build/release/v<version>/` when using `just release`.
 
 ---
 

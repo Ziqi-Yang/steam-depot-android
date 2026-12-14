@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -24,9 +26,71 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val keystoreProperties =
+        Properties().apply {
+            val file = rootProject.file("keystore.properties")
+            if (file.isFile) {
+                file.inputStream().use(::load)
+            }
+        }
+
+    val releaseStoreFilePath =
+        System.getenv("STEAM_DEPOT_KEYSTORE_PATH")
+            ?: keystoreProperties.getProperty("storeFile")
+    val releaseStorePassword =
+        System.getenv("STEAM_DEPOT_KEYSTORE_PASSWORD")
+            ?: keystoreProperties.getProperty("storePassword")
+    val releaseKeyAlias =
+        System.getenv("STEAM_DEPOT_KEY_ALIAS")
+            ?: keystoreProperties.getProperty("keyAlias")
+    val releaseKeyPassword =
+        System.getenv("STEAM_DEPOT_KEY_PASSWORD")
+            ?: keystoreProperties.getProperty("keyPassword")
+
+    val hasReleaseSigning =
+        !releaseStoreFilePath.isNullOrBlank() &&
+            !releaseStorePassword.isNullOrBlank() &&
+            !releaseKeyAlias.isNullOrBlank() &&
+            !releaseKeyPassword.isNullOrBlank() &&
+            file(releaseStoreFilePath).isFile
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStoreFilePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
+    val enableAbiSplits =
+        providers
+            .gradleProperty("enableAbiSplits")
+            .map { it.toBoolean() }
+            .orElse(
+                gradle.startParameter.taskNames.any {
+                    it.contains("release", ignoreCase = true)
+                },
+            ).get()
+
+    splits {
+        abi {
+            isEnable = enableAbiSplits
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
