@@ -10,17 +10,28 @@ import `in`.dragonbra.javasteam.steam.handlers.steamapps.PICSProductInfo
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.PICSRequest
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.callback.PICSProductInfoCallback
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Request
 import java.io.File
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 class SteamLibraryRepository(
     private val context: Context,
@@ -44,7 +55,17 @@ class SteamLibraryRepository(
         get() = File(context.cacheDir, "steam_library_cache_v1.json")
 
     private val detailsCacheDir: File
+        get() = File(context.cacheDir, "game_details_v2")
+
+    private val legacyDetailsCacheDir: File
         get() = File(context.cacheDir, "game_details_v1")
+
+    private val repoScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val pendingArtworkIds = ConcurrentHashMap.newKeySet<Int>()
+    private val attemptedArtworkIds = ConcurrentHashMap.newKeySet<Int>()
+
+    @Volatile
+    private var artworkResolveJob: Job? = null
 
     private val syncMutex = Mutex()
 
@@ -90,6 +111,9 @@ class SteamLibraryRepository(
 
     suspend fun loadCachedLibrary() =
         withContext(Dispatchers.IO) {
+            if (legacyDetailsCacheDir.exists()) {
+                runCatching { legacyDetailsCacheDir.deleteRecursively() }
+            }
             if (!cacheFile.exists()) return@withContext
             runCatching {
                 val decoded = json.decodeFromString<List<GameSummary>>(cacheFile.readText())
@@ -292,8 +316,165 @@ class SteamLibraryRepository(
                 detailsCache[appId] = parsed
             }
             persistDetails(parsed)
+            updateSummaryArtworkFromDetails(parsed)
             parsed
         }
+
+    /**
+     * Queues an AppID whose legacy unhashed cover URL returned 404 (modern 2025/2026 Steam titles
+     * like Probably Stolen). Batches visible misses into a single PICS or StoreBrowse lookup.
+     */
+    fun requestMissingArtworkResolution(appId: Int) {
+        if (appId <= 0 || !attemptedArtworkIds.add(appId)) return
+        pendingArtworkIds.add(appId)
+        synchronized(this) {
+            if (artworkResolveJob?.isActive == true) return
+            artworkResolveJob =
+                repoScope.launch {
+                    delay(250L)
+                    flushPendingArtworkResolutions()
+                }
+        }
+    }
+
+    private suspend fun flushPendingArtworkResolutions() {
+        while (pendingArtworkIds.isNotEmpty()) {
+            val batch = pendingArtworkIds.take(40)
+            batch.forEach { pendingArtworkIds.remove(it) }
+            if (batch.isEmpty()) break
+
+            val resolved = LinkedHashMap<Int, Triple<String, String, String>>()
+            if (clientManager.isLoggedIn) {
+                val picsBatch = runCatching { fetchAppDetailsBatch(batch) }.getOrDefault(emptyList())
+                for (details in picsBatch) {
+                    if (details.headerAssetPath.isNotBlank() ||
+                        details.portraitAssetPath.isNotBlank() ||
+                        details.heroAssetPath.isNotBlank()
+                    ) {
+                        resolved[details.appId] =
+                            Triple(details.headerAssetPath, details.portraitAssetPath, details.heroAssetPath)
+                    }
+                    synchronized(detailsCache) { detailsCache[details.appId] = details }
+                    persistDetails(details)
+                }
+            }
+
+            val unresolved = batch.filterNot { it in resolved }
+            if (unresolved.isNotEmpty()) {
+                resolved.putAll(fetchArtworkAssetsViaStoreBrowse(unresolved))
+            }
+
+            if (resolved.isNotEmpty()) {
+                var changed = false
+                val updated =
+                    _games.value.map { summary ->
+                        val assets = resolved[summary.appId] ?: return@map summary
+                        val nextHeader = assets.first.ifBlank { summary.headerAssetPath }
+                        val nextPortrait = assets.second.ifBlank { summary.portraitAssetPath }
+                        val nextHero = assets.third.ifBlank { summary.heroAssetPath }
+                        if (nextHeader != summary.headerAssetPath ||
+                            nextPortrait != summary.portraitAssetPath ||
+                            nextHero != summary.heroAssetPath
+                        ) {
+                            changed = true
+                            summary.copy(
+                                headerAssetPath = nextHeader,
+                                portraitAssetPath = nextPortrait,
+                                heroAssetPath = nextHero,
+                            )
+                        } else {
+                            summary
+                        }
+                    }
+                if (changed) {
+                    _games.value = updated
+                    persistCache(updated)
+                }
+            }
+        }
+    }
+
+    private fun fetchArtworkAssetsViaStoreBrowse(appIds: List<Int>): Map<Int, Triple<String, String, String>> =
+        runCatching {
+            val idsJson = appIds.joinToString(",") { """{"appid":$it}""" }
+            val inputJson =
+                """{"ids":[$idsJson],"context":{"language":"english","country_code":"US"},"data_request":{"include_assets":true}}"""
+            val encoded = URLEncoder.encode(inputJson, "UTF-8")
+            val url = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=$encoded"
+            val req =
+                Request
+                    .Builder()
+                    .url(url)
+                    .get()
+                    .build()
+            val body =
+                clientManager.httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return emptyMap()
+                    resp.body.string()
+                }
+            val root = json.parseToJsonElement(body).jsonObject
+            val items = root["response"]?.jsonObject?.get("store_items")?.jsonArray ?: return emptyMap()
+            val out = LinkedHashMap<Int, Triple<String, String, String>>()
+            for (elem in items) {
+                val item = elem.jsonObject
+                val id = item["appid"]?.jsonPrimitive?.content?.toIntOrNull() ?: continue
+                val assets = item["assets"]?.jsonObject ?: continue
+                val header = assets["header"]?.jsonPrimitive?.content.orEmpty()
+                val portrait =
+                    assets["library_capsule"]
+                        ?.jsonPrimitive
+                        ?.content
+                        .orEmpty()
+                        .ifBlank { assets["library_capsule_2x"]?.jsonPrimitive?.content.orEmpty() }
+                val hero =
+                    assets["library_hero"]
+                        ?.jsonPrimitive
+                        ?.content
+                        .orEmpty()
+                        .ifBlank { assets["library_hero_2x"]?.jsonPrimitive?.content.orEmpty() }
+                if (header.isNotBlank() || portrait.isNotBlank() || hero.isNotBlank()) {
+                    out[id] = Triple(header, portrait, hero)
+                }
+            }
+            AppLog.i(TAG, "Resolved hashed Steam artwork for ${out.size}/${appIds.size} apps via StoreBrowse")
+            out
+        }.onFailure { error ->
+            AppLog.w(TAG, "StoreBrowse artwork fallback failed", error)
+        }.getOrDefault(emptyMap())
+
+    private fun updateSummaryArtworkFromDetails(details: GameDetails) {
+        if (details.headerAssetPath.isBlank() &&
+            details.portraitAssetPath.isBlank() &&
+            details.heroAssetPath.isBlank()
+        ) {
+            return
+        }
+        var changed = false
+        val updated =
+            _games.value.map { summary ->
+                if (summary.appId != details.appId) return@map summary
+                val nextHeader = details.headerAssetPath.ifBlank { summary.headerAssetPath }
+                val nextPortrait = details.portraitAssetPath.ifBlank { summary.portraitAssetPath }
+                val nextHero = details.heroAssetPath.ifBlank { summary.heroAssetPath }
+                if (nextHeader != summary.headerAssetPath ||
+                    nextPortrait != summary.portraitAssetPath ||
+                    nextHero != summary.heroAssetPath
+                ) {
+                    changed = true
+                    summary.copy(
+                        headerAssetPath = nextHeader,
+                        portraitAssetPath = nextPortrait,
+                        heroAssetPath = nextHero,
+                    )
+                } else {
+                    summary
+                }
+            }
+        if (changed) {
+            _games.value = updated
+            persistCache(updated)
+        }
+    }
 
     suspend fun refreshLocalStatusBadges() =
         withContext(Dispatchers.IO) {

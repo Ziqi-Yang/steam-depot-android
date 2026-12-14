@@ -192,4 +192,125 @@ class PicsMetadataParserTest {
             }
         assertEquals(listOf(413150, 686060), PicsMetadataParser.parsePackageAppIds(pkg))
     }
+
+    @Test
+    fun usesBranchSpecificSizeInsteadOfHistoricalMaxSize() {
+        val root =
+            KeyValue("appinfo").apply {
+                children.add(
+                    KeyValue("common").apply {
+                        children.add(KeyValue("name", "Hollow Knight"))
+                        children.add(KeyValue("type", "Game"))
+                    },
+                )
+                children.add(
+                    KeyValue("depots").apply {
+                        children.add(
+                            KeyValue("367521").apply {
+                                children.add(KeyValue("maxsize", "9569012393"))
+                                children.add(
+                                    KeyValue("config").apply {
+                                        children.add(KeyValue("oslist", "windows"))
+                                    },
+                                )
+                                children.add(
+                                    KeyValue("manifests").apply {
+                                        children.add(
+                                            KeyValue("public").apply {
+                                                children.add(KeyValue("gid", "1234567890"))
+                                                children.add(KeyValue("size", "5231995691"))
+                                                children.add(KeyValue("download", "1950000000"))
+                                            },
+                                        )
+                                        children.add(
+                                            KeyValue("1.4.3.2").apply {
+                                                children.add(KeyValue("gid", "9876543210"))
+                                                children.add(KeyValue("size", "9569012393"))
+                                                children.add(KeyValue("download", "3400000000"))
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            }
+
+        val details = PicsMetadataParser.parseGameDetails(367520, root)
+        val depot = details.depots.single()
+        assertEquals(9569012393L, depot.maxSizeBytes)
+        assertEquals(5231995691L, depot.sizeForBranch("public"))
+        assertEquals(1950000000L, depot.downloadSizeForBranch("public"))
+        assertEquals(9569012393L, depot.sizeForBranch("1.4.3.2"))
+        assertEquals(3400000000L, depot.downloadSizeForBranch("1.4.3.2"))
+        assertEquals(5231995691L, depot.sizeForBranch("nonexistent"))
+    }
+
+    @Test
+    fun parsesHashedLibraryAssetsFullAndHeaderImage() {
+        val root =
+            KeyValue("appinfo").apply {
+                children.add(
+                    KeyValue("common").apply {
+                        children.add(KeyValue("name", "Probably Stolen"))
+                        children.add(KeyValue("type", "Game"))
+                        children.add(
+                            KeyValue("header_image").apply {
+                                children.add(
+                                    KeyValue("english", "8e4007011f88fe325fc27b05f676420682c8c6fd/header_alt_assets_3.jpg"),
+                                )
+                            },
+                        )
+                        children.add(
+                            KeyValue("library_assets_full").apply {
+                                children.add(
+                                    KeyValue("library_capsule").apply {
+                                        children.add(
+                                            KeyValue("image").apply {
+                                                children.add(
+                                                    KeyValue("english", "5cb0a6457762778c2c3bcaaa06768bb77cc791a8/library_capsule.jpg"),
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
+                                children.add(
+                                    KeyValue("library_hero").apply {
+                                        children.add(
+                                            KeyValue("image").apply {
+                                                children.add(
+                                                    KeyValue("english", "5c4503e62e9ff9d138d93d972ebd1fe62af114bc/library_hero.jpg"),
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            }
+
+        val details = PicsMetadataParser.parseGameDetails(4348910, root)
+        assertEquals(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4348910/" +
+                "8e4007011f88fe325fc27b05f676420682c8c6fd/header_alt_assets_3.jpg",
+            details.headerImageUrl,
+        )
+        assertEquals(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4348910/" +
+                "5cb0a6457762778c2c3bcaaa06768bb77cc791a8/library_capsule.jpg",
+            details.portraitCoverUrl,
+        )
+        assertEquals(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4348910/" +
+                "5c4503e62e9ff9d138d93d972ebd1fe62af114bc/library_hero.jpg",
+            details.heroBannerUrl,
+        )
+        val summary = details.toSummary()
+        assertEquals(details.headerImageUrl, summary.headerImageUrl)
+        assertEquals(details.portraitCoverUrl, summary.portraitCoverUrl)
+        assertEquals(details.heroBannerUrl, summary.heroBannerUrl)
+    }
 }

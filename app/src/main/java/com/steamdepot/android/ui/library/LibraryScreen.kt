@@ -113,6 +113,9 @@ fun LibraryScreen(
     onRefresh: () -> Unit,
     onOpenGame: (Int) -> Unit,
     onOpenSignIn: () -> Unit,
+    isSignedIn: Boolean = false,
+    onReconnect: () -> Unit = {},
+    onArtworkMissing: (Int) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val semantic = DepotTheme.colors
@@ -241,10 +244,10 @@ fun LibraryScreen(
                         Modifier
                             .size(34.dp)
                             .clickable {
-                                if (connectionState == ConnectionState.LOGGED_IN) {
-                                    onRefresh()
-                                } else {
-                                    onOpenSignIn()
+                                when {
+                                    connectionState == ConnectionState.LOGGED_IN -> onRefresh()
+                                    isSignedIn -> onReconnect()
+                                    else -> onOpenSignIn()
                                 }
                             },
                     contentAlignment = Alignment.Center,
@@ -488,6 +491,7 @@ fun LibraryScreen(
                                 game = game,
                                 activeFraction = activeTransfer?.progressFraction,
                                 pausedPercent = pausedTransfer?.let { (it.progressFraction * 100).toInt() },
+                                onArtworkMissing = { onArtworkMissing(game.appId) },
                                 onClick = { onOpenGame(game.appId) },
                             )
                         }
@@ -508,6 +512,7 @@ fun LibraryScreen(
                                 shape = groupedCardShape(index, filteredGames.size),
                                 activePercent = activeTransfer?.let { (it.progressFraction * 100).toInt() },
                                 pausedPercent = pausedTransfer?.let { (it.progressFraction * 100).toInt() },
+                                onArtworkMissing = { onArtworkMissing(game.appId) },
                                 onClick = { onOpenGame(game.appId) },
                             )
                         }
@@ -625,6 +630,7 @@ private fun GamePosterCard(
     game: GameSummary,
     activeFraction: Float?,
     pausedPercent: Int?,
+    onArtworkMissing: () -> Unit,
     onClick: () -> Unit,
 ) {
     val semantic = DepotTheme.colors
@@ -654,6 +660,7 @@ private fun GamePosterCard(
             name = game.name,
             primaryUrl = game.portraitCoverUrl,
             fallbackUrl = game.headerImageUrl,
+            onAllUrlsFailed = onArtworkMissing,
             modifier = Modifier.fillMaxSize(),
             monogramFontSizeSp = 22,
         )
@@ -777,6 +784,7 @@ private fun GameListRowCard(
     shape: RoundedCornerShape,
     activePercent: Int?,
     pausedPercent: Int?,
+    onArtworkMissing: () -> Unit,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -786,17 +794,18 @@ private fun GameListRowCard(
         onClick = onClick,
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             GameThumbnail(
                 appId = game.appId,
                 name = game.name,
                 headerImageUrl = game.headerImageUrl,
-                width = 76.dp,
-                height = 46.dp,
-                cornerRadius = 10.dp,
+                width = 86.dp,
+                height = 40.dp,
+                cornerRadius = 9.dp,
+                onAllUrlsFailed = onArtworkMissing,
             )
             Column(
                 modifier = Modifier.weight(1f),
@@ -811,7 +820,7 @@ private fun GameListRowCard(
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Text(
                         text = game.appId.toString(),

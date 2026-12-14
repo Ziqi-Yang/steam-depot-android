@@ -332,7 +332,7 @@ class StorageManager(
         val cacheTargets =
             listOf(
                 File(context.cacheDir, "image_cache"),
-                File(context.cacheDir, "game_details_v1"),
+                File(context.cacheDir, "game_details_v2"),
                 File(context.cacheDir, "steam_library_cache_v1.json"),
             )
         return cacheTargets.sumOf { directoryOrFileSizeBytes(it) }
@@ -342,6 +342,7 @@ class StorageManager(
         val before = calculateCacheBytes()
         listOf(
             File(context.cacheDir, "image_cache"),
+            File(context.cacheDir, "game_details_v2"),
             File(context.cacheDir, "game_details_v1"),
         ).forEach { dir ->
             runCatching { dir.deleteRecursively() }

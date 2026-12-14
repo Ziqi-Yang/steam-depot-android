@@ -77,6 +77,14 @@ class GameDetailViewModel(
     val state: StateFlow<GameDetailUiState> = _state.asStateFlow()
 
     init {
+        viewModelScope.launch {
+            container.libraryRepository.games.collect { list ->
+                val updated = list.firstOrNull { it.appId == appId } ?: return@collect
+                _state.update { current ->
+                    if (current.summary == updated) current else current.copy(summary = updated)
+                }
+            }
+        }
         loadAll()
     }
 

@@ -15,6 +15,7 @@ import coil3.request.crossfade
 import com.steamdepot.android.cloud.SaveBackupManager
 import com.steamdepot.android.cloud.SteamCloudRepository
 import com.steamdepot.android.download.DownloadCoordinator
+import com.steamdepot.android.download.FastDepotDownloader
 import com.steamdepot.android.library.SteamLibraryRepository
 import com.steamdepot.android.logging.AppLog
 import com.steamdepot.android.steam.SteamAuthManager
@@ -24,6 +25,7 @@ import com.steamdepot.android.storage.StorageManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.File
@@ -40,7 +42,22 @@ class AppContainer(
     val libraryRepository = SteamLibraryRepository(application, steamClientManager, storageManager)
     val backupManager = SaveBackupManager()
     val cloudRepository = SteamCloudRepository(steamClientManager, storageManager, backupManager)
-    val downloadCoordinator = DownloadCoordinator(application)
+    val downloadCoordinator =
+        DownloadCoordinator(
+            context = application,
+            verifyExecutor = { request, onProgress ->
+                val settings = storageManager.settings.first()
+                FastDepotDownloader(
+                    clientManager = steamClientManager,
+                    libraryRepository = libraryRepository,
+                    probeCacheFile = storageManager.cdnProbeCacheFile(),
+                ).verifyInstalledFiles(
+                    request = request,
+                    overrideCellId = settings.downloadRegionCellId,
+                    onProgress = onProgress,
+                )
+            },
+        )
 }
 
 class SteamDepotApp :

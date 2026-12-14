@@ -226,4 +226,109 @@ class DownloadCoordinatorTest {
         coordinator.pauseCurrentActive()
         assertTrue(coordinator.activeSpeedHistory.value.isEmpty())
     }
+
+    @Test
+    fun `verifyCompleted runs in place without flashing active card when files are intact`() {
+        val actions = mutableListOf<Pair<String, Boolean>>()
+        val coordinator =
+            DownloadCoordinator(
+                serviceLauncher = { action, delete -> actions += action to delete },
+                stateStorageFile = null,
+                verifyExecutor = { _, onProgress ->
+                    onProgress(0.5f, "hollow_knight_Data/sharedassets0.assets")
+                    VerifyResult(
+                        totalFiles = 42,
+                        intactFiles = 42,
+                        damagedOrMissingFiles = 0,
+                        bytesToRepair = 0L,
+                    )
+                },
+            )
+
+        coordinator.enqueue(
+            AppDownloadRequest(
+                appId = 367520,
+                gameName = "Hollow Knight",
+                installDirectory = "/tmp/hk",
+            ),
+        )
+        coordinator.takeNextQueued()
+        val completed = coordinator.finishActive(TransferStatus.COMPLETED)!!
+        actions.clear()
+
+        assertTrue(coordinator.verifyCompleted(completed.id))
+
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (
+            (coordinator.activeVerification.value != null || coordinator.verificationOutcome.value == null) &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(15L)
+        }
+
+        val outcome = coordinator.verificationOutcome.value
+        assertNotNull(outcome)
+        assertTrue(outcome!!.allIntact)
+        assertTrue(outcome.message.contains("42"))
+        assertEquals(1, coordinator.state.value.completed.size)
+        assertNull(coordinator.state.value.active)
+        assertTrue(
+            coordinator.state.value.queued
+                .isEmpty(),
+        )
+        assertTrue(actions.isEmpty())
+    }
+
+    @Test
+    fun `verifyCompleted enqueues repair download only when damaged files are found`() {
+        val actions = mutableListOf<Pair<String, Boolean>>()
+        val coordinator =
+            DownloadCoordinator(
+                serviceLauncher = { action, delete -> actions += action to delete },
+                stateStorageFile = null,
+                verifyExecutor = { _, onProgress ->
+                    onProgress(0.8f, "data.pak")
+                    VerifyResult(
+                        totalFiles = 10,
+                        intactFiles = 8,
+                        damagedOrMissingFiles = 2,
+                        bytesToRepair = 24_000_000L,
+                    )
+                },
+            )
+
+        coordinator.enqueue(
+            AppDownloadRequest(
+                appId = 367520,
+                gameName = "Hollow Knight",
+                installDirectory = "/tmp/hk",
+                verify = false,
+            ),
+        )
+        coordinator.takeNextQueued()
+        val completed = coordinator.finishActive(TransferStatus.COMPLETED)!!
+        actions.clear()
+
+        assertTrue(coordinator.verifyCompleted(completed.id))
+
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (
+            (coordinator.activeVerification.value != null || coordinator.verificationOutcome.value == null) &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(15L)
+        }
+
+        val outcome = coordinator.verificationOutcome.value
+        assertNotNull(outcome)
+        assertFalse(outcome!!.allIntact)
+        assertTrue(outcome.message.contains("2 damaged/missing file(s)"))
+        assertEquals(1, coordinator.state.value.queued.size)
+        assertTrue(
+            coordinator.state.value.queued
+                .first()
+                .request.verify,
+        )
+        assertEquals(DepotDownloadService.ACTION_PROCESS to false, actions.last())
+    }
 }

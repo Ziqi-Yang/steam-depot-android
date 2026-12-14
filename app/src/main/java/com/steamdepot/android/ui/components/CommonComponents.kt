@@ -35,7 +35,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -273,12 +275,15 @@ fun GameCoverArtwork(
     modifier: Modifier = Modifier,
     showMonogramOnFallback: Boolean = true,
     monogramFontSizeSp: Int = 14,
+    onAllUrlsFailed: (() -> Unit)? = null,
 ) {
     val urls =
         remember(primaryUrl, fallbackUrl) {
             listOfNotNull(primaryUrl.takeIf { it.isNotBlank() }, fallbackUrl?.takeIf { it.isNotBlank() && it != primaryUrl })
         }
     var urlIndex by remember(urls) { mutableIntStateOf(0) }
+    var notifiedFailure by remember(appId, urls) { mutableStateOf(false) }
+    val latestOnAllUrlsFailed by rememberUpdatedState(onAllUrlsFailed)
     val gradient = remember(appId) { artworkGradientFor(appId) }
     val initials = remember(name) { computeMonogramInitials(name) }
 
@@ -300,6 +305,9 @@ fun GameCoverArtwork(
             onError = {
                 if (urlIndex + 1 < urls.size) {
                     urlIndex += 1
+                } else if (!notifiedFailure) {
+                    notifiedFailure = true
+                    latestOnAllUrlsFailed?.invoke()
                 }
             },
             loading = {
@@ -329,15 +337,19 @@ fun GameThumbnail(
     appId: Int,
     name: String,
     headerImageUrl: String,
+    fallbackUrl: String? = null,
     width: Dp = 64.dp,
     height: Dp = 42.dp,
     cornerRadius: Dp = 10.dp,
+    onAllUrlsFailed: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     GameCoverArtwork(
         appId = appId,
         name = name,
         primaryUrl = headerImageUrl,
+        fallbackUrl = fallbackUrl,
+        onAllUrlsFailed = onAllUrlsFailed,
         modifier =
             modifier
                 .width(width)
@@ -376,6 +388,8 @@ private fun ArtworkGradientPlaceholder(
 @Composable
 fun MiniActiveTransferBar(
     record: TransferRecord,
+    headerImageUrl: String =
+        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
     onOpenDownloads: () -> Unit,
     onPause: () -> Unit,
     modifier: Modifier = Modifier,
@@ -418,8 +432,10 @@ fun MiniActiveTransferBar(
             GameCoverArtwork(
                 appId = record.request.appId,
                 name = record.request.gameName,
-                primaryUrl = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
-                modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)),
+                primaryUrl = headerImageUrl,
+                fallbackUrl =
+                    "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                modifier = Modifier.width(60.dp).height(32.dp).clip(RoundedCornerShape(8.dp)),
                 monogramFontSizeSp = 10,
             )
             Column(

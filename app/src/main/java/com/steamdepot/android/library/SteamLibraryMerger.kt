@@ -29,6 +29,9 @@ object SteamLibraryMerger {
                         isDownloaded = incoming.isDownloaded || prev.isDownloaded,
                         lastPlayedEpochSec = maxOf(prev.lastPlayedEpochSec, incoming.lastPlayedEpochSec),
                         playtimeMinutes = maxOf(prev.playtimeMinutes, incoming.playtimeMinutes),
+                        headerAssetPath = incoming.headerAssetPath.ifBlank { prev.headerAssetPath },
+                        portraitAssetPath = incoming.portraitAssetPath.ifBlank { prev.portraitAssetPath },
+                        heroAssetPath = incoming.heroAssetPath.ifBlank { prev.heroAssetPath },
                     )
                 }
         }
@@ -49,11 +52,16 @@ object SteamLibraryMerger {
             val prev = byId[details.appId]
             val downloaded = isDownloadedLookup(details.appId, details.name)
             byId[details.appId] =
-                details.toSummary(
-                    isDownloaded = downloaded,
-                    lastPlayedEpochSec = prev?.lastPlayedEpochSec ?: 0L,
-                    playtimeMinutes = prev?.playtimeMinutes ?: 0,
-                )
+                details
+                    .toSummary(
+                        isDownloaded = downloaded,
+                        lastPlayedEpochSec = prev?.lastPlayedEpochSec ?: 0L,
+                        playtimeMinutes = prev?.playtimeMinutes ?: 0,
+                    ).copy(
+                        headerAssetPath = details.headerAssetPath.ifBlank { prev?.headerAssetPath.orEmpty() },
+                        portraitAssetPath = details.portraitAssetPath.ifBlank { prev?.portraitAssetPath.orEmpty() },
+                        heroAssetPath = details.heroAssetPath.ifBlank { prev?.heroAssetPath.orEmpty() },
+                    )
         }
         return sortGames(byId.values.toList(), LibrarySortMode.NAME)
     }

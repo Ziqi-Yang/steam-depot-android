@@ -49,6 +49,13 @@ data class DownloadProgressSnapshot(
     val activeHost: String,
 )
 
+data class VerifyResult(
+    val totalFiles: Int,
+    val intactFiles: Int,
+    val damagedOrMissingFiles: Int,
+    val bytesToRepair: Long,
+)
+
 /**
  * High-speed, memory-bounded Steam depot downloader engine modeled on GameNative's Android pipeline:
  * - Resolves depots & manifests directly via PICS + SteamContent (no 993-package scan).
@@ -115,6 +122,181 @@ class FastDepotDownloader(
         val activeHost = AtomicReference<String?>(null)
         val activeCall = AtomicReference<Call?>(null)
         val hedged = AtomicBoolean(false)
+    }
+
+    suspend fun verifyInstalledFiles(
+        request: AppDownloadRequest,
+        overrideCellId: Int = 0,
+        onProgress: (fraction: Float, currentFile: String) -> Unit,
+    ): VerifyResult =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val installDir = File(request.installDirectory)
+            if (!installDir.isDirectory) {
+                throw IOException("Install folder does not exist: ${request.installDirectory}")
+            }
+            val configDir = File(installDir, OrderedDepotWriter.CONFIG_DIR_NAME)
+            val branch = request.branch.ifBlank { "public" }
+            val branchPassword = request.branchPassword?.takeIf { it.isNotBlank() }
+
+            onProgress(0f, "Loading depot manifest...")
+
+            val resolvedManifests = mutableListOf<Triple<Int, Long, DepotManifest>>()
+            val requestedDepotIds = request.depotIds.distinct()
+            val cachedByDepot = loadLocallyCachedManifests(configDir)
+
+            if (requestedDepotIds.isNotEmpty() && requestedDepotIds.all { it in cachedByDepot }) {
+                for (depotId in requestedDepotIds) {
+                    val (manifestId, manifest) = cachedByDepot[depotId]!!
+                    resolvedManifests += Triple(depotId, manifestId, manifest)
+                }
+            } else if (requestedDepotIds.isEmpty() && cachedByDepot.isNotEmpty()) {
+                for ((depotId, pair) in cachedByDepot) {
+                    resolvedManifests += Triple(depotId, pair.first, pair.second)
+                }
+            } else {
+                if (!clientManager.isLoggedIn) {
+                    throw IOException("Sign in to Steam to fetch missing manifest for verification.")
+                }
+                val depotPairs = resolveDepotManifestIds(request, branch)
+                if (depotPairs.isEmpty()) {
+                    throw IOException("No downloadable depots found for AppID ${request.appId}.")
+                }
+                val cdnPool =
+                    SteamCdnPool(
+                        httpClient = clientManager.downloadHttpClient,
+                        probeCacheFile = probeCacheFile,
+                        authTokenProvider = { appId, depotId, host ->
+                            clientManager.content.fetchCdnAuthTokenOrNull(appId, depotId, host)
+                        },
+                    )
+                val effectiveCellId = if (overrideCellId > 0) overrideCellId else (clientManager.client.cellID ?: 0)
+                cdnPool.loadFromSteam(
+                    steamContent = clientManager.content,
+                    cellId = effectiveCellId,
+                    appId = request.appId,
+                )
+                configDir.mkdirs()
+                for ((depotId, manifestId) in depotPairs) {
+                    val depotKey = fetchDepotKey(request.appId, depotId)
+                    val manifest =
+                        loadOrDownloadManifest(
+                            appId = request.appId,
+                            depotId = depotId,
+                            manifestId = manifestId,
+                            branch = branch,
+                            branchPassword = branchPassword,
+                            depotKey = depotKey,
+                            configDir = configDir,
+                            cdnPool = cdnPool,
+                        )
+                    resolvedManifests += Triple(depotId, manifestId, manifest)
+                }
+            }
+
+            // Deduplicate files across depots in Steam's last-depot-wins order
+            val claimedPaths = HashSet<String>()
+            val depotFiles = ArrayList<Triple<Int, Long, List<FileData>>>(resolvedManifests.size)
+            for (idx in resolvedManifests.indices.reversed()) {
+                val (depotId, manifestId, manifest) = resolvedManifests[idx]
+                val regular =
+                    manifest.files.filter { file ->
+                        if (file.flags.contains(EDepotFileFlag.Directory) || file.flags.contains(EDepotFileFlag.Symlink)) {
+                            false
+                        } else {
+                            val norm = file.fileName.replace('\\', '/').trimStart('/')
+                            claimedPaths.add(norm)
+                        }
+                    }
+                depotFiles.add(0, Triple(depotId, manifestId, regular))
+            }
+
+            val totalFiles = depotFiles.sumOf { it.third.size }
+            val totalBytes = depotFiles.sumOf { triple -> triple.third.sumOf { it.totalSize.coerceAtLeast(1L) } }
+            var checkedFiles = 0
+            var checkedBytes = 0L
+            var intactFiles = 0
+            var damagedOrMissingFiles = 0
+            var bytesToRepair = 0L
+            var lastEmitMs = 0L
+
+            for ((depotId, manifestId, files) in depotFiles) {
+                val writer =
+                    OrderedDepotWriter(
+                        installDir = installDir,
+                        depotId = depotId,
+                        manifestId = manifestId,
+                    )
+                try {
+                    for (file in files) {
+                        ensureActive()
+                        val rel = file.fileName.replace('\\', '/').trimStart('/')
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 140L || checkedFiles == 0) {
+                            lastEmitMs = now
+                            val frac =
+                                if (totalBytes > 0L) {
+                                    (checkedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.99f)
+                                } else {
+                                    0f
+                                }
+                            onProgress(frac, rel)
+                        }
+                        val plan =
+                            writer.planFileResume(
+                                relativePath = rel,
+                                expectedTotalSize = file.totalSize,
+                                chunks = file.chunks,
+                                forceVerifyExisting = true,
+                            )
+                        checkedFiles += 1
+                        checkedBytes += file.totalSize.coerceAtLeast(1L)
+                        if (plan.alreadyCompleted) {
+                            intactFiles += 1
+                        } else {
+                            damagedOrMissingFiles += 1
+                            bytesToRepair += (file.totalSize - plan.startingOffset).coerceAtLeast(0L)
+                        }
+                    }
+                } finally {
+                    writer.flushCheckpoint()
+                }
+            }
+            onProgress(1f, "")
+            VerifyResult(
+                totalFiles = totalFiles,
+                intactFiles = intactFiles,
+                damagedOrMissingFiles = damagedOrMissingFiles,
+                bytesToRepair = bytesToRepair,
+            )
+        }
+
+    private fun loadLocallyCachedManifests(configDir: File): Map<Int, Pair<Long, DepotManifest>> {
+        if (!configDir.isDirectory) return emptyMap()
+        val files =
+            configDir
+                .listFiles { f -> f.isFile && f.name.endsWith(".manifest") && f.length() > 0L }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+        val out = LinkedHashMap<Int, Pair<Long, DepotManifest>>()
+        for (file in files) {
+            val base = file.name.removeSuffix(".manifest")
+            val parts = base.split('_')
+            if (parts.size != 2) continue
+            val depotId = parts[0].toIntOrNull() ?: continue
+            val manifestId = parts[1].toLongOrNull() ?: continue
+            if (depotId in out) continue
+            val parsed =
+                runCatching {
+                    BufferedInputStream(FileInputStream(file), 65_536).use { bis ->
+                        DepotManifest.deserialize(bis)
+                    }
+                }.getOrNull() ?: continue
+            // Only accept cached manifests whose filenames are already decrypted (not encrypted base64)
+            if (!parsed.filenamesEncrypted) {
+                out[depotId] = manifestId to parsed
+            }
+        }
+        return out
     }
 
     suspend fun download(

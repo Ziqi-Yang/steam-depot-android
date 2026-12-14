@@ -12,6 +12,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.steamdepot.android.storage.StorageSettings
@@ -36,11 +39,13 @@ class MainActivity : ComponentActivity() {
                 initialValue = StorageSettings(),
             )
             val isDark = resolveDarkTheme(settings.themeMode)
+            var forceDarkStatusBar by remember { mutableStateOf(false) }
+            val darkStatusBar = isDark || forceDarkStatusBar
 
-            DisposableEffect(isDark) {
+            DisposableEffect(isDark, darkStatusBar) {
                 enableEdgeToEdge(
                     statusBarStyle =
-                        if (isDark) {
+                        if (darkStatusBar) {
                             SystemBarStyle.dark(Color.TRANSPARENT)
                         } else {
                             SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
@@ -60,7 +65,10 @@ class MainActivity : ComponentActivity() {
                 useDynamicColor = settings.useDynamicColor,
                 amoledDark = settings.amoledDark,
             ) {
-                SteamDepotRoot(container = container)
+                SteamDepotRoot(
+                    container = container,
+                    onDarkStatusBarOverride = { forceDarkStatusBar = it },
+                )
             }
         }
     }

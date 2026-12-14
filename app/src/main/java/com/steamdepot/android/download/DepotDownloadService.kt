@@ -38,6 +38,21 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+data class VerificationProgress(
+    val recordId: String,
+    val gameName: String,
+    val fraction: Float = 0f,
+    val currentFile: String = "",
+)
+
+data class VerificationOutcome(
+    val id: Long = System.nanoTime(),
+    val recordId: String,
+    val gameName: String,
+    val allIntact: Boolean,
+    val message: String,
+)
+
 class DownloadCoordinator internal constructor(
     private val serviceLauncher: (action: String, deleteFiles: Boolean) -> Unit,
     private val stateStorageFile: File? = null,
@@ -45,8 +60,22 @@ class DownloadCoordinator internal constructor(
     private val deleteDirectory: (File) -> Unit = { dir -> safeDeleteDownloadDirectory(dir) },
     private val directoryExists: (File) -> Boolean = { dir -> dir.isDirectory },
     private val readCheckpointBytes: (File) -> Long = { dir -> OrderedDepotWriter.readCheckpointProgressBytes(dir) },
+    private val verifyExecutor: (
+        suspend (
+            request: AppDownloadRequest,
+            onProgress: (fraction: Float, currentFile: String) -> Unit,
+        ) -> VerifyResult
+    )? = null,
 ) {
-    constructor(context: Context) : this(
+    constructor(
+        context: Context,
+        verifyExecutor: (
+            suspend (
+                request: AppDownloadRequest,
+                onProgress: (fraction: Float, currentFile: String) -> Unit,
+            ) -> VerifyResult
+        )? = null,
+    ) : this(
         serviceLauncher = { action, deleteFiles ->
             val intent =
                 Intent(context, DepotDownloadService::class.java)
@@ -60,6 +89,7 @@ class DownloadCoordinator internal constructor(
         },
         stateStorageFile = File(context.filesDir, "downloads_state_v1.json"),
         legacyPausedStorageFile = File(context.filesDir, "paused_downloads_v1.json"),
+        verifyExecutor = verifyExecutor,
     )
 
     companion object {
@@ -96,6 +126,7 @@ class DownloadCoordinator internal constructor(
         }
     }
 
+    private val coordinatorScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val persistLock = Any()
     private val lastActivePersistMs = AtomicLong(0L)
     private val _state = MutableStateFlow(loadPersistedState())
@@ -103,6 +134,15 @@ class DownloadCoordinator internal constructor(
 
     private val _activeSpeedHistory = MutableStateFlow<List<Long>>(emptyList())
     val activeSpeedHistory: StateFlow<List<Long>> = _activeSpeedHistory.asStateFlow()
+
+    private val _activeVerification = MutableStateFlow<VerificationProgress?>(null)
+    val activeVerification: StateFlow<VerificationProgress?> = _activeVerification.asStateFlow()
+
+    private val _verificationOutcome = MutableStateFlow<VerificationOutcome?>(null)
+    val verificationOutcome: StateFlow<VerificationOutcome?> = _verificationOutcome.asStateFlow()
+
+    @Volatile
+    private var verificationJob: Job? = null
 
     init {
         // If cold-start recovery promoted an interrupted active entry to paused, flush recovered state cleanly
@@ -244,9 +284,84 @@ class DownloadCoordinator internal constructor(
         }
     }
 
-    fun verifyCompleted(id: String): TransferRecord? {
-        val target = _state.value.completed.firstOrNull { it.id == id } ?: return null
-        return enqueue(target.request.copy(verify = true))
+    fun clearVerificationOutcome() {
+        _verificationOutcome.value = null
+    }
+
+    /**
+     * Verifies a completed game's files in-place right inside its Completed card without jumping
+     * into the Active Download hero card. Only starts a repair download if damaged or missing files
+     * are actually found.
+     */
+    fun verifyCompleted(id: String): Boolean {
+        val target = _state.value.completed.firstOrNull { it.id == id } ?: return false
+        val executor = verifyExecutor
+        if (executor == null) {
+            enqueue(target.request.copy(verify = true))
+            return true
+        }
+        if (verificationJob?.isActive == true) {
+            return false
+        }
+        _activeVerification.value =
+            VerificationProgress(
+                recordId = target.id,
+                gameName = target.request.gameName,
+                fraction = 0f,
+                currentFile = "Checking files...",
+            )
+        verificationJob =
+            coordinatorScope.launch {
+                try {
+                    val result =
+                        executor(target.request) { fraction, currentFile ->
+                            _activeVerification.value =
+                                VerificationProgress(
+                                    recordId = target.id,
+                                    gameName = target.request.gameName,
+                                    fraction = fraction,
+                                    currentFile = currentFile,
+                                )
+                        }
+                    _activeVerification.value = null
+                    if (result.damagedOrMissingFiles == 0) {
+                        _verificationOutcome.value =
+                            VerificationOutcome(
+                                recordId = target.id,
+                                gameName = target.request.gameName,
+                                allIntact = true,
+                                message = "${target.request.gameName} verified — all ${result.intactFiles} files intact",
+                            )
+                    } else {
+                        val repairSize =
+                            if (result.bytesToRepair > 0L) " (${Formatters.formatBytes(result.bytesToRepair)})" else ""
+                        _verificationOutcome.value =
+                            VerificationOutcome(
+                                recordId = target.id,
+                                gameName = target.request.gameName,
+                                allIntact = false,
+                                message =
+                                    "Found ${result.damagedOrMissingFiles} damaged/missing file(s) in " +
+                                        "${target.request.gameName}$repairSize — repairing now",
+                            )
+                        enqueue(target.request.copy(verify = true))
+                    }
+                } catch (e: CancellationException) {
+                    _activeVerification.value = null
+                    throw e
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "In-place verification failed for ${target.request.gameName}", e)
+                    _activeVerification.value = null
+                    _verificationOutcome.value =
+                        VerificationOutcome(
+                            recordId = target.id,
+                            gameName = target.request.gameName,
+                            allIntact = false,
+                            message = e.message ?: "Verification failed for ${target.request.gameName}.",
+                        )
+                }
+            }
+        return true
     }
 
     fun removeCompleted(

@@ -36,6 +36,8 @@ import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
@@ -63,6 +65,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -138,10 +141,13 @@ fun GameDetailScreen(
     onDeleteSnapshot: (SaveSnapshot) -> Unit,
     onRefreshCloud: () -> Unit,
     onDismissMessage: () -> Unit,
+    onDarkStatusBarOverride: (Boolean) -> Unit = {},
+    onArtworkMissing: (Int) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val semantic = DepotTheme.colors
     var activeTab by rememberSaveable { mutableIntStateOf(0) }
+    var isHeroExpanded by rememberSaveable { mutableStateOf(true) }
     var showPermissionGate by rememberSaveable { mutableStateOf(false) }
     var showInstallDirPicker by rememberSaveable { mutableStateOf(false) }
     var showBranchSheet by rememberSaveable { mutableStateOf(false) }
@@ -149,6 +155,13 @@ fun GameDetailScreen(
 
     val snackbarHostState = remember { SnackbarHostState() }
     val depotsScrollState = rememberScrollState()
+
+    DisposableEffect(isHeroExpanded) {
+        onDarkStatusBarOverride(isHeroExpanded)
+        onDispose {
+            onDarkStatusBarOverride(false)
+        }
+    }
 
     val folderPicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -171,11 +184,15 @@ fun GameDetailScreen(
     val hasCloud = details?.hasCloudSaves ?: summary?.hasCloudSaves ?: false
     val playtimeStr = Formatters.formatPlaytime(summary?.playtimeMinutes ?: 0)
     val heroBannerUrl =
-        details?.heroBannerUrl
+        details?.heroAssetPath?.let { details.heroBannerUrl }
+            ?: summary?.heroAssetPath?.let { summary.heroBannerUrl }
+            ?: details?.heroBannerUrl
             ?: summary?.heroBannerUrl
             ?: "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${state.appId}/library_hero.jpg"
     val headerImageUrl =
-        details?.headerImageUrl
+        details?.headerAssetPath?.let { details.headerImageUrl }
+            ?: summary?.headerAssetPath?.let { summary.headerImageUrl }
+            ?: details?.headerImageUrl
             ?: summary?.headerImageUrl
             ?: "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${state.appId}/header.jpg"
 
@@ -185,10 +202,9 @@ fun GameDetailScreen(
             ?.depots
             ?.filter { it.depotId in state.selectedDepotIds }
             .orEmpty()
-    val estimatedSizeBytes = selectedDepots.sumOf { it.maxSizeBytes }
+    val estimatedSizeBytes = selectedDepots.sumOf { it.sizeForBranch(state.selectedBranch) }
     val pushCount = CloudDiffCalculator.buildPushPlan(state.cloudEntries).size
     val hasDownloadableDepots = details == null || (availablePlatforms.isNotEmpty() && state.selectedDepotIds.isNotEmpty())
-    val useExpandedHero = activeTab == 0 && depotsScrollState.value < 180
 
     Scaffold(
         containerColor = colors.surface,
@@ -244,19 +260,14 @@ fun GameDetailScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Text(
-                                text =
-                                    if (!hasAllFilesAccess) {
-                                        "All Files Access will be requested before downloading"
-                                    } else if (state.verifyChecksums) {
-                                        "SHA-1 verified · Foreground service"
-                                    } else {
-                                        "Fast transfer · Foreground service"
-                                    },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (!hasAllFilesAccess) semantic.warning else colors.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
+                            if (!hasAllFilesAccess) {
+                                Text(
+                                    text = "All Files Access will be requested before downloading",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = semantic.warning,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
                         }
                     }
                 }
@@ -350,9 +361,56 @@ fun GameDetailScreen(
                     .padding(bottom = innerPadding.calculateBottomPadding())
                     .background(colors.surface),
         ) {
-            // Collapsing Hero Banner (Artboard 03) vs Compact Header (Artboard 04)
+            val cloudTotalBytes = state.cloudEntries.sumOf { it.cloudFile?.sizeBytes ?: 0L }
+            val cloudFileCount = state.cloudEntries.size
+            val cloudFileWord = if (cloudFileCount == 1) "file" else "files"
+            val snapshotCount = state.snapshots.size
+            val backupWord = if (snapshotCount == 1) "backup" else "backups"
+            val heroSubtitle =
+                when (activeTab) {
+                    1 -> {
+                        "$cloudFileCount cloud $cloudFileWord · ${Formatters.formatBytes(cloudTotalBytes)}"
+                    }
+
+                    2 -> {
+                        "$snapshotCount local $backupWord"
+                    }
+
+                    else -> {
+                        buildList {
+                            if (displayDeveloper.isNotBlank()) add(displayDeveloper)
+                            if (displayBuildId > 0L) add("Build $displayBuildId")
+                            if (playtimeStr.isNotBlank()) add(playtimeStr)
+                        }.joinToString(" · ").ifBlank { "Steam Depot Metadata" }
+                    }
+                }
+            val compactSubtitle =
+                when (activeTab) {
+                    1 -> {
+                        "${state.appId} · $cloudFileCount $cloudFileWord · ${Formatters.formatBytes(cloudTotalBytes)}"
+                    }
+
+                    2 -> {
+                        "${state.appId} · $snapshotCount $backupWord"
+                    }
+
+                    else -> {
+                        buildList {
+                            add("APP ${state.appId}")
+                            if (displayDeveloper.isNotBlank()) {
+                                add(displayDeveloper)
+                            } else if (displayBuildId > 0L) {
+                                add("Build $displayBuildId")
+                            }
+                        }.joinToString(" · ")
+                    }
+                }
+            val headerRefreshing = if (activeTab == 1) state.isLoadingCloud else state.isRefreshingDetails
+            val headerRefreshAction = if (activeTab == 1) onRefreshCloud else onForceRefresh
+
+            // Persistent Hero Banner with explicit Minimize / Expand toggle across all tabs
             AnimatedContent(
-                targetState = useExpandedHero,
+                targetState = isHeroExpanded,
                 transitionSpec = { fadeIn() togetherWith fadeOut() },
                 label = "detailHeaderMode",
             ) { expanded ->
@@ -360,32 +418,27 @@ fun GameDetailScreen(
                     ExpandedHeroHeader(
                         appId = state.appId,
                         title = displayTitle,
-                        developer = displayDeveloper,
-                        buildId = displayBuildId,
-                        playtimeStr = playtimeStr,
+                        subtitle = heroSubtitle,
                         hasCloud = hasCloud,
                         heroBannerUrl = heroBannerUrl,
                         headerImageUrl = headerImageUrl,
-                        isRefreshing = state.isRefreshingDetails,
+                        isRefreshing = headerRefreshing,
                         onBack = onBack,
-                        onRefresh = onForceRefresh,
+                        onToggleExpand = { isHeroExpanded = false },
+                        onRefresh = headerRefreshAction,
+                        onArtworkMissing = { onArtworkMissing(state.appId) },
                     )
                 } else {
-                    val compactSubtitle =
-                        if (activeTab == 1) {
-                            val totalBytes = state.cloudEntries.sumOf { it.cloudFile?.sizeBytes ?: 0L }
-                            "APP ${state.appId} · ${state.cloudEntries.size} files · ${Formatters.formatBytes(totalBytes)}"
-                        } else {
-                            "APP ${state.appId} · ${state.snapshots.size} backup(s)"
-                        }
                     CompactDetailHeader(
                         appId = state.appId,
                         title = displayTitle,
                         subtitle = compactSubtitle,
                         headerImageUrl = headerImageUrl,
-                        isRefreshing = state.isRefreshingDetails || state.isLoadingCloud,
+                        isRefreshing = headerRefreshing,
                         onBack = onBack,
-                        onRefresh = if (activeTab == 1) onRefreshCloud else onForceRefresh,
+                        onToggleExpand = { isHeroExpanded = true },
+                        onRefresh = headerRefreshAction,
+                        onArtworkMissing = { onArtworkMissing(state.appId) },
                     )
                 }
             }
@@ -540,15 +593,15 @@ fun GameDetailScreen(
 private fun ExpandedHeroHeader(
     appId: Int,
     title: String,
-    developer: String,
-    buildId: Long,
-    playtimeStr: String,
+    subtitle: String,
     hasCloud: Boolean,
     heroBannerUrl: String,
     headerImageUrl: String,
     isRefreshing: Boolean,
     onBack: () -> Unit,
+    onToggleExpand: () -> Unit,
     onRefresh: () -> Unit,
+    onArtworkMissing: () -> Unit,
 ) {
     Box(
         modifier = Modifier.fillMaxWidth().height(228.dp),
@@ -559,6 +612,7 @@ private fun ExpandedHeroHeader(
             primaryUrl = heroBannerUrl,
             fallbackUrl = headerImageUrl,
             showMonogramOnFallback = false,
+            onAllUrlsFailed = onArtworkMissing,
             modifier = Modifier.fillMaxSize(),
         )
 
@@ -569,9 +623,9 @@ private fun ExpandedHeroHeader(
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            0.0f to Color(0xFF0A111A).copy(alpha = 0.56f),
-                            0.4f to Color(0xFF0A111A).copy(alpha = 0.18f),
-                            0.72f to Color(0xFF0D1724).copy(alpha = 0.72f),
+                            0.0f to Color(0xFF0A111A).copy(alpha = 0.68f),
+                            0.4f to Color(0xFF0A111A).copy(alpha = 0.22f),
+                            0.72f to Color(0xFF0D1724).copy(alpha = 0.74f),
                             1.0f to Color(0xFF0D1724).copy(alpha = 0.94f),
                         ),
                     ),
@@ -591,7 +645,7 @@ private fun ExpandedHeroHeader(
                         Modifier
                             .size(38.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF101B29).copy(alpha = 0.52f))
+                            .background(Color(0xFF101B29).copy(alpha = 0.56f))
                             .clickable(onClick = onBack),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -611,7 +665,7 @@ private fun ExpandedHeroHeader(
                         modifier =
                             Modifier
                                 .clip(CircleShape)
-                                .background(Color(0xFF101B29).copy(alpha = 0.52f))
+                                .background(Color(0xFF101B29).copy(alpha = 0.56f))
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                     ) {
                         Text(
@@ -625,7 +679,23 @@ private fun ExpandedHeroHeader(
                             Modifier
                                 .size(38.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF101B29).copy(alpha = 0.52f))
+                                .background(Color(0xFF101B29).copy(alpha = 0.56f))
+                                .clickable(onClick = onToggleExpand),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = "Minimize cover",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF101B29).copy(alpha = 0.56f))
                                 .clickable(enabled = !isRefreshing, onClick = onRefresh),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -662,14 +732,8 @@ private fun ExpandedHeroHeader(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val meta =
-                        buildList {
-                            if (developer.isNotBlank()) add(developer)
-                            if (buildId > 0L) add("Build $buildId")
-                            if (playtimeStr.isNotBlank()) add(playtimeStr)
-                        }.joinToString(" · ").ifBlank { "Steam Depot Metadata" }
                     Text(
-                        text = meta,
+                        text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFE8F0F8).copy(alpha = 0.86f),
                         maxLines = 1,
@@ -705,7 +769,9 @@ private fun CompactDetailHeader(
     headerImageUrl: String,
     isRefreshing: Boolean,
     onBack: () -> Unit,
+    onToggleExpand: () -> Unit,
     onRefresh: () -> Unit,
+    onArtworkMissing: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Row(
@@ -715,12 +781,12 @@ private fun CompactDetailHeader(
                 .statusBarsPadding()
                 .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(
             modifier =
                 Modifier
-                    .size(38.dp)
+                    .size(36.dp)
                     .clip(CircleShape)
                     .background(colors.surfaceContainer)
                     .clickable(onClick = onBack),
@@ -730,14 +796,15 @@ private fun CompactDetailHeader(
                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                 contentDescription = "Back",
                 tint = colors.onSurface,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(19.dp),
             )
         }
         GameCoverArtwork(
             appId = appId,
             name = title,
             primaryUrl = headerImageUrl,
-            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)),
+            onAllUrlsFailed = onArtworkMissing,
+            modifier = Modifier.width(56.dp).height(30.dp).clip(RoundedCornerShape(8.dp)),
             monogramFontSizeSp = 10,
         )
         Column(
@@ -746,7 +813,7 @@ private fun CompactDetailHeader(
         ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
                 color = colors.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -762,7 +829,23 @@ private fun CompactDetailHeader(
         Box(
             modifier =
                 Modifier
-                    .size(38.dp)
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceContainer)
+                    .clickable(onClick = onToggleExpand),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = "Expand cover",
+                tint = colors.onSurface,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Box(
+            modifier =
+                Modifier
+                    .size(36.dp)
                     .clip(CircleShape)
                     .background(colors.surfaceContainer)
                     .clickable(enabled = !isRefreshing, onClick = onRefresh),
@@ -1042,8 +1125,20 @@ private fun DepotsTabContent(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
+                                        val branchSizeBytes = depot.sizeForBranch(state.selectedBranch)
+                                        val branchDownloadBytes = depot.downloadSizeForBranch(state.selectedBranch) ?: 0L
                                         val sizeStr =
-                                            if (depot.maxSizeBytes > 0L) " · ${Formatters.formatBytes(depot.maxSizeBytes)}" else ""
+                                            if (branchSizeBytes > 0L) {
+                                                val dlPart =
+                                                    if (branchDownloadBytes > 0L && branchDownloadBytes < branchSizeBytes) {
+                                                        " (~${Formatters.formatBytes(branchDownloadBytes)} DL)"
+                                                    } else {
+                                                        ""
+                                                    }
+                                                " · ${Formatters.formatBytes(branchSizeBytes)}$dlPart"
+                                            } else {
+                                                ""
+                                            }
                                         Text(
                                             text = "Depot ${depot.depotId}$sizeStr",
                                             style = MaterialTheme.typography.labelSmall,

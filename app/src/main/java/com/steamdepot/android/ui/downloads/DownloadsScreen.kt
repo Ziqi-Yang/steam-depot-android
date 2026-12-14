@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,13 +35,19 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +72,8 @@ import com.steamdepot.android.download.AppDownloadRequest
 import com.steamdepot.android.download.DownloadQueueState
 import com.steamdepot.android.download.TransferRecord
 import com.steamdepot.android.download.TransferStatus
+import com.steamdepot.android.download.VerificationOutcome
+import com.steamdepot.android.download.VerificationProgress
 import com.steamdepot.android.storage.StorageVolumeStats
 import com.steamdepot.android.ui.components.AllFilesAccessDialog
 import com.steamdepot.android.ui.components.ExpressiveSurfaceCard
@@ -103,6 +112,12 @@ fun DownloadsScreen(
     storageRootPath: String,
     storageStats: StorageVolumeStats?,
     hasAllFilesAccess: Boolean,
+    activeVerification: VerificationProgress? = null,
+    verificationOutcome: VerificationOutcome? = null,
+    resolveHeaderUrl: (Int) -> String = { appId ->
+        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/header.jpg"
+    },
+    onDismissVerificationOutcome: () -> Unit = {},
     onOpenGame: (Int) -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onPauseActive: () -> Unit,
@@ -121,329 +136,360 @@ fun DownloadsScreen(
     var removalTarget by remember { mutableStateOf<RemovalTarget?>(null) }
     var deleteFilesChecked by rememberSaveable { mutableStateOf(true) }
     var showPermissionGate by rememberSaveable { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
 
-    Column(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .background(colors.surface)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        // Header + Storage Capacity card matching Paper Artboard 05
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "Downloads",
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = colors.onSurface,
-                )
-                val (badgeText, badgeFg, badgeBg) =
-                    when {
-                        queueState.activeCount > 0 -> {
-                            Triple("${queueState.activeCount} ACTIVE", colors.onPrimaryContainer, colors.primaryContainer)
-                        }
+    LaunchedEffect(verificationOutcome?.id) {
+        val outcome = verificationOutcome ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(
+            message = outcome.message,
+            withDismissAction = true,
+            duration = SnackbarDuration.Long,
+        )
+        onDismissVerificationOutcome()
+    }
 
-                        queueState.pausedCount > 0 -> {
-                            Triple("${queueState.pausedCount} PAUSED", semantic.warning, semantic.warningSoft)
-                        }
-
-                        queueState.failed.isNotEmpty() -> {
-                            Triple("${queueState.failed.size} FAILED", semantic.danger, semantic.dangerSoft)
-                        }
-
-                        queueState.completed.isNotEmpty() -> {
-                            Triple("${queueState.completed.size} READY", semantic.success, semantic.successSoft)
-                        }
-
-                        else -> {
-                            Triple("IDLE", colors.onSurfaceVariant, colors.surfaceContainer)
-                        }
-                    }
-                StatusPill(
-                    text = badgeText,
-                    textColor = badgeFg,
-                    backgroundColor = badgeBg,
-                )
-            }
-
-            ExpressiveSurfaceCard(
-                shape = RoundedCornerShape(18.dp),
-                onClick = if (!hasAllFilesAccess) onRequestAllFilesAccess else null,
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+    Scaffold(
+        containerColor = colors.surface,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    ) { innerPadding ->
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .background(colors.surface)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // Header + Storage Capacity card matching Paper Artboard 05
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                    Text(
+                        text = "Downloads",
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = colors.onSurface,
+                    )
+                    val (badgeText, badgeFg, badgeBg) =
+                        when {
+                            queueState.activeCount > 0 -> {
+                                Triple("${queueState.activeCount} ACTIVE", colors.onPrimaryContainer, colors.primaryContainer)
+                            }
+
+                            activeVerification != null -> {
+                                Triple("VERIFYING", colors.onPrimaryContainer, colors.primaryContainer)
+                            }
+
+                            queueState.pausedCount > 0 -> {
+                                Triple("${queueState.pausedCount} PAUSED", semantic.warning, semantic.warningSoft)
+                            }
+
+                            queueState.failed.isNotEmpty() -> {
+                                Triple("${queueState.failed.size} FAILED", semantic.danger, semantic.dangerSoft)
+                            }
+
+                            queueState.completed.isNotEmpty() -> {
+                                Triple("${queueState.completed.size} READY", semantic.success, semantic.successSoft)
+                            }
+
+                            else -> {
+                                Triple("IDLE", colors.onSurfaceVariant, colors.surfaceContainer)
+                            }
+                        }
+                    StatusPill(
+                        text = badgeText,
+                        textColor = badgeFg,
+                        backgroundColor = badgeBg,
+                    )
+                }
+
+                ExpressiveSurfaceCard(
+                    shape = RoundedCornerShape(18.dp),
+                    onClick = if (!hasAllFilesAccess) onRequestAllFilesAccess else null,
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text =
-                                if (storageStats != null) {
-                                    "${Formatters.formatBytes(storageStats.freeBytes)} free · Internal Storage"
-                                } else if (hasAllFilesAccess) {
-                                    "Download Directory · Ready"
-                                } else {
-                                    "All Files Access Required"
-                                },
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp),
-                        )
-                        StatusPill(
-                            text = if (hasAllFilesAccess) "GRANTED" else "GRANT",
-                            textColor = if (hasAllFilesAccess) semantic.success else semantic.warning,
-                            backgroundColor = if (hasAllFilesAccess) semantic.successSoft else semantic.warningSoft,
-                        )
-                    }
-                    if (storageStats != null) {
-                        Box(
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .height(5.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.surfaceContainerHigh),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
+                            Text(
+                                text =
+                                    if (storageStats != null) {
+                                        "${Formatters.formatBytes(storageStats.freeBytes)} free · Internal Storage"
+                                    } else if (hasAllFilesAccess) {
+                                        "Download Directory · Ready"
+                                    } else {
+                                        "All Files Access Required"
+                                    },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            )
+                            StatusPill(
+                                text = if (hasAllFilesAccess) "GRANTED" else "GRANT",
+                                textColor = if (hasAllFilesAccess) semantic.success else semantic.warning,
+                                backgroundColor = if (hasAllFilesAccess) semantic.successSoft else semantic.warningSoft,
+                            )
+                        }
+                        if (storageStats != null) {
                             Box(
                                 modifier =
                                     Modifier
-                                        .fillMaxWidth(storageStats.usedFraction)
+                                        .fillMaxWidth()
                                         .height(5.dp)
                                         .clip(CircleShape)
-                                        .background(
-                                            if (storageStats.usedFraction > 0.9f) semantic.warning else colors.secondary,
-                                        ),
-                            )
-                        }
-                    }
-                    Text(
-                        text = storageRootPath,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-
-        val hasAnyTransfers =
-            queueState.active != null ||
-                queueState.paused.isNotEmpty() ||
-                queueState.failed.isNotEmpty() ||
-                queueState.queued.isNotEmpty() ||
-                queueState.completed.isNotEmpty()
-
-        val active = queueState.active
-        if (active != null) {
-            ActiveTransferHeroCard(
-                record = active,
-                speedHistory = activeSpeedHistory,
-                onOpenGame = { onOpenGame(active.request.appId) },
-                onPause = onPauseActive,
-                onCancel = {
-                    deleteFilesChecked = true
-                    removalTarget = RemovalTarget.CancelActive(active)
-                },
-            )
-        } else if (!hasAnyTransfers) {
-            ExpressiveSurfaceCard(shape = RoundedCornerShape(22.dp)) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(22.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Box(
-                        modifier =
-                            Modifier
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(colors.primaryContainer),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DownloadDone,
-                            contentDescription = null,
-                            tint = colors.onPrimaryContainer,
-                            modifier = Modifier.size(26.dp),
-                        )
-                    }
-                    Text(
-                        text = "No depot downloads yet",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.onSurface,
-                    )
-                    Text(
-                        text = "Pick any owned game in Library to pull its PC game depot files directly into shared storage.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-
-        if (queueState.paused.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SectionLabel("Paused · ${queueState.paused.size}", modifier = Modifier.padding(horizontal = 4.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    queueState.paused.forEachIndexed { idx, pausedItem ->
-                        PausedTransferCard(
-                            record = pausedItem,
-                            shape = groupedCardShape(idx, queueState.paused.size),
-                            onOpenGame = { onOpenGame(pausedItem.request.appId) },
-                            onResume = {
-                                if (hasAllFilesAccess) {
-                                    onResumePaused(pausedItem.id)
-                                } else {
-                                    showPermissionGate = true
-                                }
-                            },
-                            onCancel = {
-                                deleteFilesChecked = true
-                                removalTarget = RemovalTarget.CancelPaused(pausedItem)
-                            },
-                        )
-                    }
-                }
-            }
-        }
-
-        if (queueState.failed.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SectionLabel("Needs Attention · ${queueState.failed.size}", modifier = Modifier.padding(horizontal = 4.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    queueState.failed.forEachIndexed { idx, failedItem ->
-                        FailedTransferCard(
-                            record = failedItem,
-                            shape = groupedCardShape(idx, queueState.failed.size),
-                            onOpenGame = { onOpenGame(failedItem.request.appId) },
-                            onRetry = {
-                                if (hasAllFilesAccess) {
-                                    onRetryFailed(failedItem.id)
-                                } else {
-                                    showPermissionGate = true
-                                }
-                            },
-                            onDismiss = {
-                                deleteFilesChecked = false
-                                removalTarget = RemovalTarget.DismissFailed(failedItem)
-                            },
-                        )
-                    }
-                }
-            }
-        }
-
-        if (queueState.queued.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SectionLabel("Queued · ${queueState.queued.size}", modifier = Modifier.padding(horizontal = 4.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    queueState.queued.forEachIndexed { idx, item ->
-                        ExpressiveSurfaceCard(
-                            shape = groupedCardShape(idx, queueState.queued.size),
-                            onClick = { onOpenGame(item.request.appId) },
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        .background(colors.surfaceContainerHigh),
                             ) {
-                                GameCoverArtwork(
-                                    appId = item.request.appId,
-                                    name = item.request.gameName,
-                                    primaryUrl =
-                                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
-                                            "${item.request.appId}/header.jpg",
-                                    modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
-                                    monogramFontSizeSp = 10,
-                                )
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    Text(
-                                        text = item.request.gameName,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = colors.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = "${item.request.os.replaceFirstChar(
-                                            Char::uppercase,
-                                        )} · ${item.request.branch} · App ${item.request.appId}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                TextButton(
-                                    onClick = {
-                                        if (hasAllFilesAccess) {
-                                            onStartQueuedNow(item.id)
-                                        } else {
-                                            showPermissionGate = true
-                                        }
-                                    },
-                                ) {
-                                    Text("Start")
-                                }
                                 Box(
                                     modifier =
                                         Modifier
-                                            .size(32.dp)
+                                            .fillMaxWidth(storageStats.usedFraction)
+                                            .height(5.dp)
                                             .clip(CircleShape)
-                                            .background(colors.surfaceContainer)
-                                            .clickable { onRemoveQueued(item.id) },
-                                    contentAlignment = Alignment.Center,
+                                            .background(
+                                                if (storageStats.usedFraction > 0.9f) semantic.warning else colors.secondary,
+                                            ),
+                                )
+                            }
+                        }
+                        Text(
+                            text = storageRootPath,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            val hasAnyTransfers =
+                queueState.active != null ||
+                    queueState.paused.isNotEmpty() ||
+                    queueState.failed.isNotEmpty() ||
+                    queueState.queued.isNotEmpty() ||
+                    queueState.completed.isNotEmpty()
+
+            val active = queueState.active
+            if (active != null) {
+                ActiveTransferHeroCard(
+                    record = active,
+                    headerImageUrl = resolveHeaderUrl(active.request.appId),
+                    speedHistory = activeSpeedHistory,
+                    onOpenGame = { onOpenGame(active.request.appId) },
+                    onPause = onPauseActive,
+                    onCancel = {
+                        deleteFilesChecked = true
+                        removalTarget = RemovalTarget.CancelActive(active)
+                    },
+                )
+            } else if (!hasAnyTransfers) {
+                ExpressiveSurfaceCard(shape = RoundedCornerShape(22.dp)) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(22.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .size(52.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(colors.primaryContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DownloadDone,
+                                contentDescription = null,
+                                tint = colors.onPrimaryContainer,
+                                modifier = Modifier.size(26.dp),
+                            )
+                        }
+                        Text(
+                            text = "No depot downloads yet",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.onSurface,
+                        )
+                        Text(
+                            text = "Pick any owned game in Library to pull its PC game depot files directly into shared storage.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            if (queueState.paused.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Paused · ${queueState.paused.size}", modifier = Modifier.padding(horizontal = 4.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        queueState.paused.forEachIndexed { idx, pausedItem ->
+                            PausedTransferCard(
+                                record = pausedItem,
+                                headerImageUrl = resolveHeaderUrl(pausedItem.request.appId),
+                                shape = groupedCardShape(idx, queueState.paused.size),
+                                onOpenGame = { onOpenGame(pausedItem.request.appId) },
+                                onResume = {
+                                    if (hasAllFilesAccess) {
+                                        onResumePaused(pausedItem.id)
+                                    } else {
+                                        showPermissionGate = true
+                                    }
+                                },
+                                onCancel = {
+                                    deleteFilesChecked = true
+                                    removalTarget = RemovalTarget.CancelPaused(pausedItem)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (queueState.failed.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Needs Attention · ${queueState.failed.size}", modifier = Modifier.padding(horizontal = 4.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        queueState.failed.forEachIndexed { idx, failedItem ->
+                            FailedTransferCard(
+                                record = failedItem,
+                                headerImageUrl = resolveHeaderUrl(failedItem.request.appId),
+                                shape = groupedCardShape(idx, queueState.failed.size),
+                                onOpenGame = { onOpenGame(failedItem.request.appId) },
+                                onRetry = {
+                                    if (hasAllFilesAccess) {
+                                        onRetryFailed(failedItem.id)
+                                    } else {
+                                        showPermissionGate = true
+                                    }
+                                },
+                                onDismiss = {
+                                    deleteFilesChecked = false
+                                    removalTarget = RemovalTarget.DismissFailed(failedItem)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (queueState.queued.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Queued · ${queueState.queued.size}", modifier = Modifier.padding(horizontal = 4.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        queueState.queued.forEachIndexed { idx, item ->
+                            ExpressiveSurfaceCard(
+                                shape = groupedCardShape(idx, queueState.queued.size),
+                                onClick = { onOpenGame(item.request.appId) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Remove from queue",
-                                        tint = colors.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp),
+                                    GameCoverArtwork(
+                                        appId = item.request.appId,
+                                        name = item.request.gameName,
+                                        primaryUrl = resolveHeaderUrl(item.request.appId),
+                                        fallbackUrl =
+                                            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
+                                                "${item.request.appId}/header.jpg",
+                                        modifier = Modifier.width(78.dp).height(36.dp).clip(RoundedCornerShape(9.dp)),
+                                        monogramFontSizeSp = 10,
                                     )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = item.request.gameName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = colors.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${item.request.os.replaceFirstChar(
+                                                Char::uppercase,
+                                            )} · ${item.request.branch} · App ${item.request.appId}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            if (hasAllFilesAccess) {
+                                                onStartQueuedNow(item.id)
+                                            } else {
+                                                showPermissionGate = true
+                                            }
+                                        },
+                                    ) {
+                                        Text("Start")
+                                    }
+                                    Box(
+                                        modifier =
+                                            Modifier
+                                                .size(32.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.surfaceContainer)
+                                                .clickable { onRemoveQueued(item.id) },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Remove from queue",
+                                            tint = colors.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        if (queueState.completed.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SectionLabel("Downloaded · ${queueState.completed.size}", modifier = Modifier.padding(horizontal = 4.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    queueState.completed.forEachIndexed { idx, doneItem ->
-                        CompletedTransferCard(
-                            record = doneItem,
-                            shape = groupedCardShape(idx, queueState.completed.size),
-                            onOpenGame = { onOpenGame(doneItem.request.appId) },
-                            onVerify = {
-                                if (hasAllFilesAccess) {
-                                    onVerifyCompleted(doneItem.id)
-                                } else {
-                                    showPermissionGate = true
-                                }
-                            },
-                            onRemove = {
-                                deleteFilesChecked = false
-                                removalTarget = RemovalTarget.RemoveCompleted(doneItem)
-                            },
-                        )
+            if (queueState.completed.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Downloaded · ${queueState.completed.size}", modifier = Modifier.padding(horizontal = 4.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        queueState.completed.forEachIndexed { idx, doneItem ->
+                            val itemVerification =
+                                activeVerification?.takeIf { it.recordId == doneItem.id }
+                            CompletedTransferCard(
+                                record = doneItem,
+                                headerImageUrl = resolveHeaderUrl(doneItem.request.appId),
+                                verification = itemVerification,
+                                isAnyVerificationRunning = activeVerification != null,
+                                shape = groupedCardShape(idx, queueState.completed.size),
+                                onOpenGame = { onOpenGame(doneItem.request.appId) },
+                                onVerify = {
+                                    if (hasAllFilesAccess) {
+                                        onVerifyCompleted(doneItem.id)
+                                    } else {
+                                        showPermissionGate = true
+                                    }
+                                },
+                                onRemove = {
+                                    deleteFilesChecked = false
+                                    removalTarget = RemovalTarget.RemoveCompleted(doneItem)
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -568,6 +614,7 @@ fun DownloadsScreen(
 @Composable
 private fun ActiveTransferHeroCard(
     record: TransferRecord,
+    headerImageUrl: String,
     speedHistory: List<Long>,
     onOpenGame: () -> Unit,
     onPause: () -> Unit,
@@ -602,8 +649,10 @@ private fun ActiveTransferHeroCard(
             GameCoverArtwork(
                 appId = record.request.appId,
                 name = record.request.gameName,
-                primaryUrl = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
-                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)),
+                primaryUrl = headerImageUrl,
+                fallbackUrl =
+                    "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                modifier = Modifier.width(82.dp).height(38.dp).clip(RoundedCornerShape(9.dp)),
                 monogramFontSizeSp = 11,
             )
             Column(
@@ -852,6 +901,7 @@ private fun ThroughputSparkline(
 @Composable
 private fun PausedTransferCard(
     record: TransferRecord,
+    headerImageUrl: String,
     shape: RoundedCornerShape,
     onOpenGame: () -> Unit,
     onResume: () -> Unit,
@@ -874,8 +924,10 @@ private fun PausedTransferCard(
                 GameCoverArtwork(
                     appId = record.request.appId,
                     name = record.request.gameName,
-                    primaryUrl = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
-                    modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                    primaryUrl = headerImageUrl,
+                    fallbackUrl =
+                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                    modifier = Modifier.width(78.dp).height(36.dp).clip(RoundedCornerShape(9.dp)),
                     monogramFontSizeSp = 10,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -962,6 +1014,7 @@ private fun PausedTransferCard(
 @Composable
 private fun FailedTransferCard(
     record: TransferRecord,
+    headerImageUrl: String,
     shape: RoundedCornerShape,
     onOpenGame: () -> Unit,
     onRetry: () -> Unit,
@@ -982,8 +1035,10 @@ private fun FailedTransferCard(
                 GameCoverArtwork(
                     appId = record.request.appId,
                     name = record.request.gameName,
-                    primaryUrl = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
-                    modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                    primaryUrl = headerImageUrl,
+                    fallbackUrl =
+                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                    modifier = Modifier.width(78.dp).height(36.dp).clip(RoundedCornerShape(9.dp)),
                     monogramFontSizeSp = 10,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1051,6 +1106,9 @@ private fun FailedTransferCard(
 @Composable
 private fun CompletedTransferCard(
     record: TransferRecord,
+    headerImageUrl: String,
+    verification: VerificationProgress?,
+    isAnyVerificationRunning: Boolean,
     shape: RoundedCornerShape,
     onOpenGame: () -> Unit,
     onVerify: () -> Unit,
@@ -1058,6 +1116,14 @@ private fun CompletedTransferCard(
 ) {
     val colors = MaterialTheme.colorScheme
     val semantic = DepotTheme.colors
+    val isVerifying = verification != null
+    val verifyPercent = ((verification?.fraction ?: 0f) * 100f).toInt().coerceIn(0, 100)
+    val animatedVerifyProgress by animateFloatAsState(
+        targetValue = (verification?.fraction ?: 0f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 180),
+        label = "verifyProgress",
+    )
+
     ExpressiveSurfaceCard(shape = shape, onClick = onOpenGame) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -1071,8 +1137,10 @@ private fun CompletedTransferCard(
                 GameCoverArtwork(
                     appId = record.request.appId,
                     name = record.request.gameName,
-                    primaryUrl = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
-                    modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                    primaryUrl = headerImageUrl,
+                    fallbackUrl =
+                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                    modifier = Modifier.width(78.dp).height(36.dp).clip(RoundedCornerShape(9.dp)),
                     monogramFontSizeSp = 10,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1096,19 +1164,60 @@ private fun CompletedTransferCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = record.request.installDirectory,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    if (isVerifying) {
+                        val fileHint =
+                            verification
+                                ?.currentFile
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { "Verifying: $it" }
+                                ?: "Verifying depot files..."
+                        Text(
+                            text = fileHint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        Text(
+                            text = record.request.installDirectory,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (isVerifying) {
+                    StatusPill(
+                        text = if (verifyPercent > 0) "$verifyPercent%" else "CHK",
+                        textColor = colors.onPrimaryContainer,
+                        backgroundColor = colors.primaryContainer,
+                    )
+                } else {
+                    StatusPill(
+                        text = "READY",
+                        textColor = semantic.success,
+                        backgroundColor = semantic.successSoft,
                     )
                 }
-                StatusPill(
-                    text = "READY",
-                    textColor = semantic.success,
-                    backgroundColor = semantic.successSoft,
-                )
+            }
+
+            if (isVerifying) {
+                if ((verification?.fraction ?: 0f) <= 0f) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                        color = colors.primary,
+                        trackColor = colors.surfaceContainerHigh,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = { animatedVerifyProgress },
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                        color = colors.primary,
+                        trackColor = colors.surfaceContainerHigh,
+                    )
+                }
             }
 
             Row(
@@ -1117,20 +1226,31 @@ private fun CompletedTransferCard(
             ) {
                 FilledTonalButton(
                     onClick = onVerify,
+                    enabled = !isAnyVerificationRunning,
                     modifier = Modifier.weight(1f).height(36.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     shape = CircleShape,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.VerifiedUser,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text("Verify", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (isVerifying) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Verifying...", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.VerifiedUser,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Verify", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 FilledTonalButton(
                     onClick = onRemove,
+                    enabled = !isVerifying,
                     modifier = Modifier.weight(1f).height(36.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     shape = CircleShape,

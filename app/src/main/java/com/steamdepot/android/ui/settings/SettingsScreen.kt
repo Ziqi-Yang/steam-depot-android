@@ -281,7 +281,7 @@ fun SettingsScreen(
                     iconTint = colors.onSurface,
                     iconBg = colors.surfaceContainer,
                     title = "Library Layout",
-                    subtitle = "Choose between Steam cover posters or compact list",
+                    subtitle = "Poster Grid or Compact List",
                     shape = groupedCardShape(rowIdx, appearanceCount),
                     onClick = {
                         val next =

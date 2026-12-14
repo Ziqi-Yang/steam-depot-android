@@ -32,6 +32,17 @@ object PicsMetadataParser {
             }
         val cloudRoots = parseCloudSaveRoots(ufs["savefiles"])
 
+        val libraryAssets = common["library_assets_full"]
+        val headerAssetPath =
+            extractLocalizedAsset(common["header_image"])
+                .ifBlank { extractLocalizedAsset(libraryAssets["library_header"]["image"]) }
+        val portraitAssetPath =
+            extractLocalizedAsset(libraryAssets["library_capsule"]["image"])
+                .ifBlank { extractLocalizedAsset(libraryAssets["library_capsule"]["image2x"]) }
+        val heroAssetPath =
+            extractLocalizedAsset(libraryAssets["library_hero"]["image"])
+                .ifBlank { extractLocalizedAsset(libraryAssets["library_hero"]["image2x"]) }
+
         return GameDetails(
             appId = appId,
             name = name,
@@ -43,6 +54,9 @@ object PicsMetadataParser {
             depots = depots,
             cloudMaxBytes = cloudMaxBytes,
             cloudSaveRoots = cloudRoots,
+            headerAssetPath = headerAssetPath,
+            portraitAssetPath = portraitAssetPath,
+            heroAssetPath = heroAssetPath,
         )
     }
 
@@ -82,6 +96,8 @@ object PicsMetadataParser {
                 val manifestsNode = child["manifests"]
                 val configNode = child["config"]
                 val manifests = linkedMapOf<String, Long>()
+                val sizesByBranch = linkedMapOf<String, Long>()
+                val downloadSizesByBranch = linkedMapOf<String, Long>()
                 var maxSize = child["maxsize"].asLong(0L)
 
                 if (manifestsNode != KeyValue.INVALID) {
@@ -94,8 +110,15 @@ object PicsMetadataParser {
                             manifests[branchName] = gid
                         }
                         val size = branchManifest["size"].asLong(0L)
-                        if (size > maxSize) {
-                            maxSize = size
+                        if (size > 0L) {
+                            sizesByBranch[branchName] = size
+                            if (size > maxSize) {
+                                maxSize = size
+                            }
+                        }
+                        val dlSize = branchManifest["download"].asLong(0L)
+                        if (dlSize > 0L) {
+                            downloadSizesByBranch[branchName] = dlSize
                         }
                     }
                 }
@@ -123,6 +146,8 @@ object PicsMetadataParser {
                     language = language,
                     maxSizeBytes = maxSize,
                     manifestsByBranch = manifests,
+                    sizesByBranch = sizesByBranch,
+                    downloadSizesByBranch = downloadSizesByBranch,
                 )
             }.sortedBy { it.depotId }
     }
@@ -137,6 +162,22 @@ object PicsMetadataParser {
                 pattern = entry["pattern"].value ?: "*",
             )
         }
+    }
+
+    private fun extractLocalizedAsset(node: KeyValue): String {
+        if (node == KeyValue.INVALID) return ""
+        val direct = node.value?.trim().orEmpty()
+        if (direct.isNotBlank()) return direct
+        val preferredKeys = listOf("english", "schinese", "tchinese")
+        for (key in preferredKeys) {
+            val v = node[key].value?.trim().orEmpty()
+            if (v.isNotBlank()) return v
+        }
+        return node.children
+            .firstOrNull { !it.value.isNullOrBlank() }
+            ?.value
+            ?.trim()
+            .orEmpty()
     }
 
     private fun buildDefaultDepotLabel(

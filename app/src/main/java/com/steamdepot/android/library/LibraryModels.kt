@@ -20,6 +20,8 @@ data class DepotInfo(
     val language: String? = null,
     val maxSizeBytes: Long = 0L,
     val manifestsByBranch: Map<String, Long> = emptyMap(),
+    val sizesByBranch: Map<String, Long> = emptyMap(),
+    val downloadSizesByBranch: Map<String, Long> = emptyMap(),
 ) {
     fun matchesOs(targetOs: String): Boolean {
         if (osList.isEmpty()) return true
@@ -27,6 +29,15 @@ data class DepotInfo(
     }
 
     fun manifestForBranch(branch: String): Long? = manifestsByBranch[branch] ?: manifestsByBranch["public"]
+
+    fun sizeForBranch(branch: String): Long =
+        sizesByBranch[branch]?.takeIf { it > 0L }
+            ?: sizesByBranch["public"]?.takeIf { it > 0L }
+            ?: maxSizeBytes
+
+    fun downloadSizeForBranch(branch: String): Long? =
+        downloadSizesByBranch[branch]?.takeIf { it > 0L }
+            ?: downloadSizesByBranch["public"]?.takeIf { it > 0L }
 }
 
 @Serializable
@@ -45,6 +56,17 @@ data class LibrarySyncProgress(
         get() = if (total > 0) (loaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
 }
 
+internal fun buildSteamAssetUrl(
+    appId: Int,
+    relativePath: String,
+    legacyFilename: String,
+): String {
+    val clean = relativePath.trim().trimStart('/')
+    if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+    val tail = clean.ifBlank { legacyFilename }
+    return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/$tail"
+}
+
 @Serializable
 data class GameSummary(
     val appId: Int,
@@ -55,15 +77,18 @@ data class GameSummary(
     val latestBuildId: Long = 0L,
     val lastPlayedEpochSec: Long = 0L,
     val playtimeMinutes: Int = 0,
+    val headerAssetPath: String = "",
+    val portraitAssetPath: String = "",
+    val heroAssetPath: String = "",
 ) {
     val headerImageUrl: String
-        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/header.jpg"
+        get() = buildSteamAssetUrl(appId, headerAssetPath, "header.jpg")
 
     val portraitCoverUrl: String
-        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/library_600x900.jpg"
+        get() = buildSteamAssetUrl(appId, portraitAssetPath, "library_600x900.jpg")
 
     val heroBannerUrl: String
-        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/library_hero.jpg"
+        get() = buildSteamAssetUrl(appId, heroAssetPath, "library_hero.jpg")
 }
 
 @Serializable
@@ -78,19 +103,22 @@ data class GameDetails(
     val depots: List<DepotInfo> = emptyList(),
     val cloudMaxBytes: Long = 0L,
     val cloudSaveRoots: List<CloudSaveRootInfo> = emptyList(),
+    val headerAssetPath: String = "",
+    val portraitAssetPath: String = "",
+    val heroAssetPath: String = "",
 ) {
     companion object {
         val CANONICAL_PLATFORMS: List<String> = listOf("windows", "linux", "macos")
     }
 
     val headerImageUrl: String
-        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/header.jpg"
+        get() = buildSteamAssetUrl(appId, headerAssetPath, "header.jpg")
 
     val portraitCoverUrl: String
-        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/library_600x900.jpg"
+        get() = buildSteamAssetUrl(appId, portraitAssetPath, "library_600x900.jpg")
 
     val heroBannerUrl: String
-        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/library_hero.jpg"
+        get() = buildSteamAssetUrl(appId, heroAssetPath, "library_hero.jpg")
 
     val hasCloudSaves: Boolean
         get() = cloudMaxBytes > 0L || cloudSaveRoots.isNotEmpty()
@@ -132,5 +160,8 @@ data class GameDetails(
             latestBuildId = latestBuildId,
             lastPlayedEpochSec = lastPlayedEpochSec,
             playtimeMinutes = playtimeMinutes,
+            headerAssetPath = headerAssetPath,
+            portraitAssetPath = portraitAssetPath,
+            heroAssetPath = heroAssetPath,
         )
 }
