@@ -39,6 +39,7 @@ import okhttp3.OkHttpClient
 import java.io.File
 import java.util.EnumSet
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 enum class ConnectionState {
@@ -60,6 +61,8 @@ class SteamClientManager(
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val connectionPlan = SteamConnectionPlan()
     private val reconnectMutex = Mutex()
+    private val connectLock = Any()
+    private val cmConnectionActive = AtomicBoolean(false)
     private val disconnectAck = AtomicReference<CompletableDeferred<Unit>?>(null)
 
     val httpClient: OkHttpClient =
@@ -167,17 +170,20 @@ class SteamClientManager(
 
     fun connect() {
         startCallbackLoop()
-        if (isConnected) {
-            return
-        }
-        _connectionState.value = ConnectionState.CONNECTING
-        val candidates =
-            runCatching {
-                client.configuration.serverList
-                    .getAllEndPoints()
-                    .toList()
-            }.getOrDefault(emptyList())
-        val firstServer = connectionPlan.begin(candidates)
+        val firstServer =
+            synchronized(connectLock) {
+                if (isConnected || _connectionState.value == ConnectionState.CONNECTING) {
+                    return
+                }
+                _connectionState.value = ConnectionState.CONNECTING
+                val candidates =
+                    runCatching {
+                        client.configuration.serverList
+                            .getAllEndPoints()
+                            .toList()
+                    }.getOrDefault(emptyList())
+                connectionPlan.begin(candidates)
+            }
         connectTo(firstServer)
     }
 
@@ -185,7 +191,7 @@ class SteamClientManager(
         reconnectMutex.withLock {
             startCallbackLoop()
             AppLog.i(TAG, "Rebuilding Steam CM connection cleanly")
-            if (client.isConnected || _connectionState.value != ConnectionState.DISCONNECTED) {
+            if (client.isConnected || cmConnectionActive.get() || _connectionState.value != ConnectionState.DISCONNECTED) {
                 val ack = CompletableDeferred<Unit>()
                 disconnectAck.set(ack)
                 connectionPlan.clear()
@@ -228,6 +234,7 @@ class SteamClientManager(
     }
 
     fun onDisconnected(userInitiated: Boolean) {
+        cmConnectionActive.set(false)
         val pendingAck = disconnectAck.getAndSet(null)
         if (pendingAck != null) {
             pendingAck.complete(Unit)
@@ -254,12 +261,43 @@ class SteamClientManager(
     }
 
     private fun connectTo(server: ServerRecord?) {
-        if (server != null) {
-            AppLog.i(TAG, "Connecting to Steam CM ${server.endpoint} (${server.protocolTypes})")
-            client.connect(server)
-        } else {
-            AppLog.i(TAG, "Connecting to default Steam CM")
-            client.connect()
+        try {
+            performClientConnect(server)
+        } catch (e: AssertionError) {
+            AppLog.w(TAG, "CMClient.connect saw a stale connection; detaching and retrying cleanly", e)
+            scope.launch {
+                retryConnectAfterStaleDisconnect(server)
+            }
+        }
+    }
+
+    private fun performClientConnect(server: ServerRecord?) {
+        synchronized(connectLock) {
+            cmConnectionActive.set(true)
+            if (server != null) {
+                AppLog.i(TAG, "Connecting to Steam CM ${server.endpoint} (${server.protocolTypes})")
+                client.connect(server)
+            } else {
+                AppLog.i(TAG, "Connecting to default Steam CM")
+                client.connect()
+            }
+        }
+    }
+
+    private suspend fun retryConnectAfterStaleDisconnect(server: ServerRecord?) {
+        val ack = CompletableDeferred<Unit>()
+        disconnectAck.set(ack)
+        runCatching { client.disconnect() }
+        withTimeoutOrNull(2_000L) { ack.await() }
+        disconnectAck.compareAndSet(ack, null)
+        delay(200L)
+        if (_connectionState.value != ConnectionState.CONNECTING) return
+        try {
+            performClientConnect(server)
+        } catch (e: AssertionError) {
+            AppLog.e(TAG, "CMClient.connect still saw a stale connection after disconnect retry", e)
+            cmConnectionActive.set(false)
+            _connectionState.value = ConnectionState.DISCONNECTED
         }
     }
 }

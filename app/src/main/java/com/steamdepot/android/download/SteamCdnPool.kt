@@ -101,7 +101,7 @@ class CdnServerLease internal constructor(
 class SteamCdnPool(
     private val httpClient: OkHttpClient,
     private val probeCacheFile: File? = null,
-    private val authTokenProvider: (suspend (appId: Int, depotId: Int, host: String) -> String?)? = null,
+    private val authTokenProvider: (suspend (appId: Int, depotId: Int, host: String) -> CdnAuthToken?)? = null,
 ) {
     companion object {
         private const val TAG = "SteamCdnPool"
@@ -112,9 +112,11 @@ class SteamCdnPool(
         private const val PROBE_CANDIDATE_COUNT = 24
         private const val PROBE_CONCURRENCY = 16
         private const val PROBE_PER_HOST_TIMEOUT_MS = 2_500L
-        private const val PROBE_TOTAL_DEADLINE_MS = 4_500L
+        private const val PROBE_TOTAL_DEADLINE_MS = 6_000L
         private const val PROBE_CONGESTED_FLOOR_BPS = 1024.0 * 1024.0 // 1 MiB/s
         private const val HOST_COOLDOWN_MS = 60_000L
+        private const val AUTH_TOKEN_EXPIRY_SKEW_MS = 60_000L
+        internal const val DEFAULT_AUTH_TOKEN_TTL_MS = 10L * 60L * 1000L
         private const val MAX_CONSECUTIVE_ERRORS = 2
         private const val MAX_CONSECUTIVE_SLOW_CHUNKS = 2
         private const val SLOW_CHUNK_ELAPSED_MS = 5_000L
@@ -123,8 +125,9 @@ class SteamCdnPool(
         private const val MAX_FAST_TIER_HOSTS = 6
         private const val FAST_TIER_MIN_RATIO = 0.25
         private const val FAST_TIER_MIN_BPS = 512.0 * 1024.0
-        private val OTHER_CELLS = intArrayOf(1, 4, 5, 14, 15, 25, 32, 33, 38, 50, 52, 63, 64, 66, 92, 116)
+        private val OTHER_CELLS = intArrayOf(33, 32, 108, 52, 31, 1, 4, 5, 14, 15, 25, 38, 50, 63, 64, 66, 92, 116)
         private const val WIDEN_TARGET_NEW_HOSTS = 12
+        private const val WIDEN_MAX_PER_CELL = 4
 
         private val json =
             Json {
@@ -140,7 +143,7 @@ class SteamCdnPool(
             query: String? = null,
             proxyServer: Server? = null,
         ): HttpUrl {
-            val scheme = if (server.protocol == Server.ConnectionProtocol.HTTP) "http" else "https"
+            var scheme = if (server.protocol == Server.ConnectionProtocol.HTTP) "http" else "https"
             var host = server.vHost ?: server.host ?: ""
             var port = server.port
             var path = command
@@ -150,6 +153,7 @@ class SteamCdnPool(
                     proxyServer.proxyRequestPathTemplate!!
                         .replace("%host%", host)
                         .replace("%path%", "/$command")
+                scheme = if (proxyServer.protocol == Server.ConnectionProtocol.HTTP) "http" else "https"
                 host = proxyServer.vHost ?: proxyServer.host ?: ""
                 port = proxyServer.port
                 path = template
@@ -170,15 +174,11 @@ class SteamCdnPool(
                         },
                     ).addPathSegments(path.trimStart('/'))
 
-            if (!query.isNullOrBlank()) {
-                for (param in query.split("&")) {
-                    val kv = param.split("=", limit = 2)
-                    if (kv.size == 2) {
-                        builder.addQueryParameter(kv[0], kv[1])
-                    } else if (kv.size == 1 && kv[0].isNotEmpty()) {
-                        builder.addQueryParameter(kv[0], "")
-                    }
-                }
+            // Steam GetCDNAuthToken returns a pre-formatted query string (often starting with '?');
+            // strip any leading '?' and use encodedQuery to avoid turning '?' into '%3F' or double-encoding '%'.
+            val cleanQuery = query?.trim()?.trimStart('?')
+            if (!cleanQuery.isNullOrEmpty()) {
+                builder.encodedQuery(cleanQuery)
             }
             return builder.build()
         }
@@ -199,6 +199,7 @@ class SteamCdnPool(
 
     private var steamContentRef: SteamContent? = null
     private var loadedAppId: Int = 0
+    private var loadedCellId: Int = 0
     private val widenMutex = Mutex()
 
     @Volatile
@@ -206,7 +207,8 @@ class SteamCdnPool(
 
     private val pickLock = Any()
     private val pickCounter = AtomicInteger(0)
-    private val authTokens = ConcurrentHashMap<Pair<Int, String>, String>()
+    private val authTokens = ConcurrentHashMap<Pair<Int, String>, CdnAuthToken>()
+    private val authTokenLocks = ConcurrentHashMap<Pair<Int, String>, Mutex>()
     private val badHostsMarked = ConcurrentHashMap.newKeySet<String>()
     private val probeClient: OkHttpClient by lazy {
         httpClient
@@ -224,6 +226,7 @@ class SteamCdnPool(
     ) {
         steamContentRef = steamContent
         loadedAppId = appId
+        loadedCellId = cellId
         widened = false
 
         val rawServers = fetchSteamPipeServers(steamContent, cellId, maxServers)
@@ -235,7 +238,14 @@ class SteamCdnPool(
         }
 
         initializeServers(eligible)
-        AppLog.i(TAG, "Loaded ${pool.size} Steam CDN servers (cellId=$cellId)")
+        val preview =
+            pool
+                .take(4)
+                .joinToString(", ") { entry ->
+                    val scheme = if (entry.server.protocol == Server.ConnectionProtocol.HTTP) "http" else "https"
+                    "$scheme://${entry.hostKey}"
+                }
+        AppLog.i(TAG, "Loaded ${pool.size} Steam CDN servers (cellId=$cellId, sample=[$preview])")
     }
 
     internal fun initializeServers(servers: List<Server>) {
@@ -318,14 +328,18 @@ class SteamCdnPool(
             val newlyAdded = mutableListOf<CdnServerScore>()
 
             for (cell in OTHER_CELLS) {
+                if (cell == loadedCellId) continue
                 val raw =
                     runCatching { fetchSteamPipeServers(steamContent, cell, 10) }
                         .getOrDefault(emptyList())
                 val eligible = filterEligibleServers(raw, loadedAppId)
+                var addedFromCell = 0
                 for (server in eligible) {
                     val key = hostKeyFor(server)
                     if (known.add(key)) {
                         newlyAdded += CdnServerScore(server = server, hostKey = key)
+                        addedFromCell += 1
+                        if (addedFromCell >= WIDEN_MAX_PER_CELL || newlyAdded.size >= WIDEN_TARGET_NEW_HOSTS) break
                     }
                 }
                 if (newlyAdded.size >= WIDEN_TARGET_NEW_HOSTS) break
@@ -471,21 +485,44 @@ class SteamCdnPool(
     fun getCachedAuthToken(
         depotId: Int,
         hostKey: String,
-    ): String? = authTokens[depotId to hostKey]
+    ): String? {
+        val entry = authTokens[depotId to hostKey] ?: return null
+        if (System.currentTimeMillis() + AUTH_TOKEN_EXPIRY_SKEW_MS >= entry.expiresAtMs) {
+            return null
+        }
+        return entry.token
+    }
 
     suspend fun refreshAuthToken(
         appId: Int,
         depotId: Int,
         server: Server,
+        forceRefresh: Boolean = false,
     ): String? {
         val host = server.host ?: server.vHost ?: return null
         val hostKey = hostKeyFor(server)
         val provider = authTokenProvider ?: return null
-        val token = runCatching { provider(appId, depotId, host) }.getOrNull()
-        if (!token.isNullOrBlank()) {
-            authTokens[depotId to hostKey] = token
+        val key = depotId to hostKey
+        val previousToken = authTokens[key]?.token
+        val lock = authTokenLocks.computeIfAbsent(key) { Mutex() }
+        return lock.withLock {
+            val current = authTokens[key]
+            val now = System.currentTimeMillis()
+            val currentValid = current != null && now + AUTH_TOKEN_EXPIRY_SKEW_MS < current.expiresAtMs
+            if (currentValid && (!forceRefresh || current.token != previousToken)) {
+                return@withLock current.token
+            }
+            if (forceRefresh) {
+                authTokens.remove(key)
+            }
+            val fetched = runCatching { provider(appId, depotId, host) }.getOrNull()
+            if (fetched != null && fetched.token.isNotBlank()) {
+                authTokens[key] = fetched
+                fetched.token
+            } else {
+                null
+            }
         }
-        return token
     }
 
     suspend fun fetchBytes(
@@ -578,17 +615,21 @@ class SteamCdnPool(
         }
     }
 
-    private fun filterEligibleServers(
+    internal fun filterEligibleServers(
         rawServers: List<Server>,
         appId: Int,
-    ): List<Server> =
-        rawServers
-            .filter { server ->
+    ): List<Server> {
+        val base =
+            rawServers.filter { server ->
                 val hostOk = !(server.vHost ?: server.host).isNullOrBlank()
                 val appOk = server.allowedAppIds.isEmpty() || appId in server.allowedAppIds
                 hostOk && appOk && (server.type == "SteamCache" || server.type == "CDN")
-            }.sortedBy { it.weightedLoad }
+            }
+        val preferred = base.filterNot { it.steamChinaOnly }.ifEmpty { base }
+        return preferred
+            .sortedBy { it.weightedLoad }
             .distinctBy { hostKeyFor(it) }
+    }
 
     private suspend fun probeHostBatch(
         candidates: List<CdnServerScore>,
@@ -621,9 +662,10 @@ class SteamCdnPool(
         var token = getCachedAuthToken(depotId, entry.hostKey)
         try {
             var response = executeProbeRequest(entry.server, command, token)
-            if (response.code == 403 && token == null) {
-                token = refreshAuthToken(appId, depotId, entry.server)
-                if (token != null) {
+            if (response.code == 401 || response.code == 403) {
+                val refreshed = refreshAuthToken(appId, depotId, entry.server, forceRefresh = token != null)
+                if (!refreshed.isNullOrBlank() && refreshed != token) {
+                    token = refreshed
                     response = executeProbeRequest(entry.server, command, token)
                 }
             }
@@ -638,11 +680,13 @@ class SteamCdnPool(
                 entry.consecutiveSlowChunks = 0
                 entry.cooldownUntilMs = 0L
             } else {
+                AppLog.d(TAG, "Probe failed for ${entry.hostKey}: HTTP ${response.code}")
                 entry.cooldownUntilMs = System.currentTimeMillis() + HOST_COOLDOWN_MS
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.d(TAG, "Probe failed for ${entry.hostKey}: ${e::class.simpleName}: ${e.message}")
             entry.cooldownUntilMs = System.currentTimeMillis() + HOST_COOLDOWN_MS
         }
     }
@@ -740,6 +784,11 @@ class SteamCdnPool(
     }
 }
 
+data class CdnAuthToken(
+    val token: String,
+    val expiresAtMs: Long,
+)
+
 data class HttpBytesResponse(
     val code: Int,
     val message: String,
@@ -752,11 +801,18 @@ suspend fun SteamContent.fetchCdnAuthTokenOrNull(
     appId: Int,
     depotId: Int,
     host: String,
-): String? {
+): CdnAuthToken? {
     val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     return try {
         val result = getCDNAuthToken(appId, depotId, host, scope).await()
-        if (result.result == EResult.OK) result.token else null
+        if (result.result == EResult.OK && result.token.isNotBlank()) {
+            val now = System.currentTimeMillis()
+            val rawExpiry = result.expiration.time
+            val expiresAtMs = if (rawExpiry > now) rawExpiry else now + SteamCdnPool.DEFAULT_AUTH_TOKEN_TTL_MS
+            CdnAuthToken(token = result.token, expiresAtMs = expiresAtMs)
+        } else {
+            null
+        }
     } finally {
         scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
     }

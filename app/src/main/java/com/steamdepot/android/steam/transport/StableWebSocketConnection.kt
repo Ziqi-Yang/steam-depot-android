@@ -38,8 +38,10 @@ internal class StableWebSocketConnection : Connection() {
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val lifecycleLock = Any()
+    private val disconnectNotifyLock = Any()
     private var lifecycleGeneration = 0L
     private var disconnecting = false
+    private var disconnectedNotified = false
 
     @Volatile
     private var client: HttpClient? = null
@@ -62,6 +64,9 @@ internal class StableWebSocketConnection : Connection() {
                 disconnecting = false
                 ++lifecycleGeneration
             }
+        synchronized(disconnectNotifyLock) {
+            disconnectedNotified = false
+        }
 
         val newJob =
             scope.launch(start = CoroutineStart.LAZY) {
@@ -149,21 +154,35 @@ internal class StableWebSocketConnection : Connection() {
     private fun disconnectInternal(userInitiated: Boolean) {
         val resources =
             synchronized(lifecycleLock) {
-                if (disconnecting) return
-                disconnecting = true
-                ++lifecycleGeneration
-                val snapshot = TransportResources(connectionJob, session, client)
-                connectionJob = null
-                session = null
-                client = null
-                snapshot
+                if (disconnecting) {
+                    null
+                } else {
+                    disconnecting = true
+                    ++lifecycleGeneration
+                    val snapshot = TransportResources(connectionJob, session, client)
+                    connectionJob = null
+                    session = null
+                    client = null
+                    snapshot
+                }
             }
 
-        scope.launch {
-            runCatching { resources.session?.close() }
-            runCatching { resources.client?.close() }
-            resources.job?.cancel()
-            onDisconnected(userInitiated)
+        resources?.job?.cancel()
+
+        // Invoke onDisconnected synchronously before returning so JavaSteam's CMClient clears
+        // `CMClient.connection = null` before `assert connection == null` in CMClient.connect().
+        synchronized(disconnectNotifyLock) {
+            if (!disconnectedNotified) {
+                disconnectedNotified = true
+                onDisconnected(userInitiated)
+            }
+        }
+
+        if (resources != null && (resources.session != null || resources.client != null)) {
+            scope.launch {
+                runCatching { resources.session?.close() }
+                runCatching { resources.client?.close() }
+            }
         }
     }
 

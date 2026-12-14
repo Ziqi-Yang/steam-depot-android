@@ -18,6 +18,8 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
 
+    <!-- SteamPipe Mainland China and regional CDN nodes advertise https_support="unavailable" (HTTP port 80);
+         Steam Auth/CM/API stay on WSS/HTTPS and all depot chunks remain AES-256 encrypted + Adler32 verified. -->
     <application
         android:name=".SteamDepotApp"
         android:allowBackup="false"
@@ -27,7 +29,8 @@
         android:requestLegacyExternalStorage="true"
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
-        android:theme="@style/Theme.SteamDepotAndroid">
+        android:theme="@style/Theme.SteamDepotAndroid"
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"

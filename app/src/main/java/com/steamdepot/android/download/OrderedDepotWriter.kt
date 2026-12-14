@@ -94,6 +94,7 @@ class OrderedDepotWriter(
         }
     }
 
+    private val canonicalInstallDir: File = runCatching { installDir.canonicalFile }.getOrElse { installDir.absoluteFile }
     private val configDir = File(installDir, CONFIG_DIR_NAME).apply { mkdirs() }
     private val checkpointFile = File(configDir, "resume_${depotId}_v1.json")
 
@@ -251,11 +252,12 @@ class OrderedDepotWriter(
         if (flushImmediately) {
             saveCheckpoint()
         } else {
-            val count = filesSinceLastCheckpoint.incrementAndGet()
             val now = System.currentTimeMillis()
-            if (count >= CHECKPOINT_FLUSH_FILE_BATCH || now - lastCheckpointFlushMs.get() >= CHECKPOINT_FLUSH_INTERVAL_MS) {
+            if (now - lastCheckpointFlushMs.get() >= CHECKPOINT_FLUSH_INTERVAL_MS) {
                 filesSinceLastCheckpoint.set(0)
                 saveCheckpoint()
+            } else {
+                filesSinceLastCheckpoint.incrementAndGet()
             }
         }
     }
@@ -292,11 +294,10 @@ class OrderedDepotWriter(
     private fun resolveTargetFile(relativePath: String): File {
         val sanitized = relativePath.replace('\\', '/').trimStart('/')
         val candidate = File(installDir, sanitized)
-        val canonicalRoot = installDir.canonicalFile
         val canonicalCandidate = candidate.canonicalFile
         if (
-            canonicalCandidate.path != canonicalRoot.path &&
-            !canonicalCandidate.path.startsWith(canonicalRoot.path + File.separator)
+            canonicalCandidate.path != canonicalInstallDir.path &&
+            !canonicalCandidate.path.startsWith(canonicalInstallDir.path + File.separator)
         ) {
             throw SecurityException("Manifest file escapes install directory: $relativePath")
         }

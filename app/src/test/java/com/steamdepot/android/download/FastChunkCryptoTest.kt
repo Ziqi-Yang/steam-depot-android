@@ -1,12 +1,20 @@
 package com.steamdepot.android.download
 
+import `in`.dragonbra.javasteam.enums.EDepotFileFlag
 import `in`.dragonbra.javasteam.types.ChunkData
+import `in`.dragonbra.javasteam.types.DepotManifest
+import `in`.dragonbra.javasteam.types.FileData
 import `in`.dragonbra.javasteam.util.Adler32
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.security.SecureRandom
+import java.util.Base64
+import java.util.EnumSet
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import javax.crypto.Cipher
@@ -145,5 +153,58 @@ class FastChunkCryptoTest {
 
         val decoded = FastChunkCrypto.decryptAndDecompress(chunkInfo, wireChunk, depotKey)
         assertArrayEquals(plaintext, decoded)
+    }
+
+    @Test
+    fun `decryptManifestFilenames decrypts fileName and linkTarget identically to Steam format and sorts case-insensitively`() {
+        val rng = SecureRandom()
+        val depotKey = ByteArray(32).also { rng.nextBytes(it) }
+        val keySpec = SecretKeySpec(depotKey, "AES")
+        val ecb = Cipher.getInstance("AES/ECB/NoPadding")
+        val cbc = Cipher.getInstance("AES/CBC/PKCS5Padding")
+
+        fun encryptName(plain: String): String {
+            val iv = ByteArray(16).also { rng.nextBytes(it) }
+            ecb.init(Cipher.ENCRYPT_MODE, keySpec)
+            val encIv = ecb.doFinal(iv)
+            cbc.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(iv))
+            val encPayload = cbc.doFinal(plain.toByteArray(Charsets.UTF_8) + byteArrayOf(0))
+            return Base64.getEncoder().encodeToString(encIv + encPayload)
+        }
+
+        val manifest =
+            DepotManifest().apply {
+                filenamesEncrypted = true
+                files.add(
+                    FileData(
+                        fileName = encryptName("projectzomboid\\lib\\libfmod.so"),
+                        fileNameHash = ByteArray(0),
+                        chunks = mutableListOf(),
+                        flags = EnumSet.of(EDepotFileFlag.Symlink),
+                        totalSize = 0L,
+                        fileHash = ByteArray(0),
+                        linkTarget = encryptName("libfmod.so.13"),
+                    ),
+                )
+                files.add(
+                    FileData(
+                        fileName = encryptName("A_First\\readme.txt"),
+                        fileNameHash = ByteArray(0),
+                        chunks = mutableListOf(),
+                        flags = EnumSet.noneOf(EDepotFileFlag::class.java),
+                        totalSize = 12L,
+                        fileHash = ByteArray(0),
+                        linkTarget = "",
+                    ),
+                )
+            }
+
+        assertTrue(FastChunkCrypto.decryptManifestFilenames(manifest, depotKey))
+        assertFalse(manifest.filenamesEncrypted)
+        assertEquals(
+            listOf("A_First${File.separator}readme.txt", "projectzomboid${File.separator}lib${File.separator}libfmod.so"),
+            manifest.files.map { it.fileName },
+        )
+        assertEquals("libfmod.so.13", manifest.files[1].linkTarget)
     }
 }

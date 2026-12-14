@@ -24,8 +24,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.Call
 import okhttp3.Request
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -65,6 +69,7 @@ class FastDepotDownloader(
     companion object {
         private const val TAG = "FastDepotDl"
         private const val MAX_CHUNK_RETRIES = 6
+        private const val MAX_MANIFEST_ATTEMPTS = 8
         private const val FETCHED_CHANNEL_CAPACITY = 4
         private const val MAX_DECRYPT_WORKERS = 4
         private const val FRONTIER_HEDGE_DELAY_MS = 3_000L
@@ -217,16 +222,30 @@ class FastDepotDownloader(
             depotFileLists.add(0, rd to filtered)
         }
 
-        // 6. Probe CDN servers with a real chunk URL (max 4.5s once per 30 min per network)
+        // 6. Probe CDN servers with a full-sized (>=256 KiB) chunk URL so tiny 500-byte files
+        // don't artificially measure ~0.1 MB/s and trigger false overseas cell widening!
         val sampleChunk =
-            depotFileLists
-                .asSequence()
-                .flatMap { (rd, files) ->
-                    files
-                        .asSequence()
-                        .filter { !it.flags.contains(EDepotFileFlag.Directory) && it.chunks.isNotEmpty() }
-                        .map { rd.depotId to it.chunks.first() }
-                }.firstOrNull()
+            run {
+                var best: Pair<Int, ChunkData>? = null
+                outer@ for ((rd, files) in depotFileLists) {
+                    for (file in files) {
+                        if (file.flags.contains(EDepotFileFlag.Directory) || file.flags.contains(EDepotFileFlag.Symlink)) {
+                            continue
+                        }
+                        for (chunk in file.chunks) {
+                            if (chunk.chunkID == null) continue
+                            if (chunk.compressedLength >= 256 * 1024) {
+                                best = rd.depotId to chunk
+                                break@outer
+                            }
+                            if (best == null || chunk.compressedLength > best.second.compressedLength) {
+                                best = rd.depotId to chunk
+                            }
+                        }
+                    }
+                }
+                best
+            }
 
         if (sampleChunk != null && sampleChunk.second.chunkID != null) {
             onProgress(
@@ -264,7 +283,9 @@ class FastDepotDownloader(
         // 7. Compute total size & fast contiguous resume plan across all depots
         val totalUncompressedBytes =
             depotFileLists.sumOf { (_, files) ->
-                files.filter { !it.flags.contains(EDepotFileFlag.Directory) }.sumOf { it.totalSize }
+                files
+                    .filter { !it.flags.contains(EDepotFileFlag.Directory) && !it.flags.contains(EDepotFileFlag.Symlink) }
+                    .sumOf { it.totalSize }
             }
 
         val totalCompletedBytes = AtomicLong(0L)
@@ -786,15 +807,16 @@ class FastDepotDownloader(
         val command = "depot/$depotId/chunk/$chunkIdHex"
         val serverLease = cdnPool.acquireServer(excludeHostKeys = excludeHostKeys)
         try {
-            var token = cdnPool.getCachedAuthToken(depotId, serverLease.hostKey)
             val startNs = System.nanoTime()
-            var response = executeChunkGet(serverLease.server, command, token, cdnPool)
-            if (response.code == 403 && token == null) {
-                token = cdnPool.refreshAuthToken(appId, depotId, serverLease.server)
-                if (token != null) {
-                    response = executeChunkGet(serverLease.server, command, token, cdnPool)
-                }
-            }
+            val response =
+                executeAuthorizedCdnGet(
+                    appId = appId,
+                    depotId = depotId,
+                    server = serverLease.server,
+                    hostKey = serverLease.hostKey,
+                    command = command,
+                    cdnPool = cdnPool,
+                )
             val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
             if (response.code in 200..299 && response.bytes.size == chunk.compressedLength) {
                 cdnPool.recordSuccess(serverLease.hostKey, response.bytes.size, elapsedMs)
@@ -836,23 +858,20 @@ class FastDepotDownloader(
             val serverLease = cdnPool.acquireServer(excludeHostKeys = if (attempt <= 3) triedHosts else emptySet())
             triedHosts += serverLease.hostKey
             tracker.activeHost.set(serverLease.hostKey)
-            var token = cdnPool.getCachedAuthToken(depotId, serverLease.hostKey)
             val startNs = System.nanoTime()
 
             try {
-                var response =
-                    executeChunkGet(serverLease.server, command, token, cdnPool) { call ->
+                val response =
+                    executeAuthorizedCdnGet(
+                        appId = appId,
+                        depotId = depotId,
+                        server = serverLease.server,
+                        hostKey = serverLease.hostKey,
+                        command = command,
+                        cdnPool = cdnPool,
+                    ) { call ->
                         tracker.activeCall.set(call)
                     }
-                if (response.code == 403 && token == null) {
-                    token = cdnPool.refreshAuthToken(appId, depotId, serverLease.server)
-                    if (token != null) {
-                        response =
-                            executeChunkGet(serverLease.server, command, token, cdnPool) { call ->
-                                tracker.activeCall.set(call)
-                            }
-                    }
-                }
                 val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
 
                 if (response.code in 200..299 && response.bytes.size == chunk.compressedLength) {
@@ -914,17 +933,18 @@ class FastDepotDownloader(
             }
             val serverLease = cdnPool.acquireServer(excludeHostKeys = if (attempt <= 3) triedHosts else emptySet())
             triedHosts += serverLease.hostKey
-            var token = cdnPool.getCachedAuthToken(depotId, serverLease.hostKey)
             val startNs = System.nanoTime()
 
             try {
-                var response = executeChunkGet(serverLease.server, command, token, cdnPool)
-                if (response.code == 403 && token == null) {
-                    token = cdnPool.refreshAuthToken(appId, depotId, serverLease.server)
-                    if (token != null) {
-                        response = executeChunkGet(serverLease.server, command, token, cdnPool)
-                    }
-                }
+                val response =
+                    executeAuthorizedCdnGet(
+                        appId = appId,
+                        depotId = depotId,
+                        server = serverLease.server,
+                        hostKey = serverLease.hostKey,
+                        command = command,
+                        cdnPool = cdnPool,
+                    )
                 val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
 
                 if (response.code in 200..299 && response.bytes.size == chunk.compressedLength) {
@@ -956,6 +976,26 @@ class FastDepotDownloader(
             }
         }
         throw IOException("Failed to download chunk $chunkIdHex after $MAX_CHUNK_RETRIES attempts", lastError)
+    }
+
+    private suspend fun executeAuthorizedCdnGet(
+        appId: Int,
+        depotId: Int,
+        server: `in`.dragonbra.javasteam.steam.cdn.Server,
+        hostKey: String,
+        command: String,
+        cdnPool: SteamCdnPool,
+        onCallCreated: ((Call) -> Unit)? = null,
+    ): HttpBytesResponse {
+        val cachedToken = cdnPool.getCachedAuthToken(depotId, hostKey)
+        var response = executeChunkGet(server, command, cachedToken, cdnPool, onCallCreated)
+        if (response.code == 401 || response.code == 403) {
+            val refreshed = cdnPool.refreshAuthToken(appId, depotId, server, forceRefresh = cachedToken != null)
+            if (!refreshed.isNullOrBlank() && refreshed != cachedToken) {
+                response = executeChunkGet(server, command, refreshed, cdnPool, onCallCreated)
+            }
+        }
+        return response
     }
 
     private suspend fun executeChunkGet(
@@ -1026,9 +1066,14 @@ class FastDepotDownloader(
     ): DepotManifest {
         val cacheFile = File(configDir, "${depotId}_$manifestId.manifest")
         if (cacheFile.isFile && cacheFile.length() > 0L) {
-            val cached = runCatching { DepotManifest.loadFromFile(cacheFile.absolutePath) }.getOrNull()
+            val cached =
+                runCatching {
+                    BufferedInputStream(FileInputStream(cacheFile), 65_536).use { bis ->
+                        DepotManifest.deserialize(bis)
+                    }
+                }.getOrNull()
             if (cached != null) {
-                cached.decryptFilenames(depotKey)
+                FastChunkCrypto.decryptManifestFilenames(cached, depotKey)
                 AppLog.i(TAG, "Loaded cached manifest ${depotId}_$manifestId (${cached.files.size} entries)")
                 return cached
             }
@@ -1060,18 +1105,28 @@ class FastDepotDownloader(
 
         val triedHosts = LinkedHashSet<String>()
         var lastError: Throwable? = null
-        for (attempt in 1..6) {
+        for (attempt in 1..MAX_MANIFEST_ATTEMPTS) {
+            if (attempt == 4) {
+                cdnPool.widenFromOtherCells()
+            }
             val serverEntry = cdnPool.pickServer(excludeHostKeys = triedHosts)
             triedHosts += serverEntry.hostKey
-            var token = cdnPool.getCachedAuthToken(depotId, serverEntry.hostKey)
-            try {
-                var resp = executeChunkGet(serverEntry.server, command, token, cdnPool)
-                if (resp.code == 403 && token == null) {
-                    token = cdnPool.refreshAuthToken(appId, depotId, serverEntry.server)
-                    if (token != null) {
-                        resp = executeChunkGet(serverEntry.server, command, token, cdnPool)
-                    }
+            val scheme =
+                if (serverEntry.server.protocol == `in`.dragonbra.javasteam.steam.cdn.Server.ConnectionProtocol.HTTP) {
+                    "http"
+                } else {
+                    "https"
                 }
+            try {
+                val resp =
+                    executeAuthorizedCdnGet(
+                        appId = appId,
+                        depotId = depotId,
+                        server = serverEntry.server,
+                        hostKey = serverEntry.hostKey,
+                        command = command,
+                        cdnPool = cdnPool,
+                    )
                 if (resp.code in 200..299 && resp.bytes.isNotEmpty()) {
                     val manifestBytes =
                         ZipInputStream(ByteArrayInputStream(resp.bytes)).use { zis ->
@@ -1079,21 +1134,48 @@ class FastDepotDownloader(
                             zis.readBytes()
                         }
                     val manifest = DepotManifest.deserialize(ByteArrayInputStream(manifestBytes))
-                    manifest.decryptFilenames(depotKey)
-                    runCatching { manifest.saveToFile(cacheFile.absolutePath) }
-                    AppLog.i(TAG, "Downloaded manifest ${depotId}_$manifestId (${manifest.files.size} entries)")
+                    FastChunkCrypto.decryptManifestFilenames(manifest, depotKey)
+                    runCatching {
+                        BufferedOutputStream(FileOutputStream(cacheFile), 65_536).use { bos ->
+                            manifest.serialize(bos)
+                        }
+                    }
+                    AppLog.i(
+                        TAG,
+                        "Downloaded manifest ${depotId}_$manifestId via $scheme://${serverEntry.hostKey} " +
+                            "(${manifest.files.size} entries)",
+                    )
                     return manifest
                 }
-                lastError = IOException("Manifest HTTP ${resp.code} from ${serverEntry.hostKey}")
+                lastError = IOException("Manifest HTTP ${resp.code} from $scheme://${serverEntry.hostKey}")
+                AppLog.w(
+                    TAG,
+                    "Manifest attempt $attempt/$MAX_MANIFEST_ATTEMPTS failed: ${lastError.message}",
+                )
                 cdnPool.recordFailure(serverEntry.hostKey, immediateCooldown = resp.code == 401 || resp.code == 403)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 lastError = e
-                cdnPool.recordFailure(serverEntry.hostKey)
+                AppLog.w(
+                    TAG,
+                    "Manifest attempt $attempt/$MAX_MANIFEST_ATTEMPTS failed on $scheme://${serverEntry.hostKey}",
+                    e,
+                )
+                val hardErr =
+                    e is java.net.UnknownHostException ||
+                        e is javax.net.ssl.SSLException ||
+                        e is java.net.UnknownServiceException
+                cdnPool.recordFailure(serverEntry.hostKey, immediateCooldown = hardErr)
             }
             delay(150L * attempt)
         }
-        throw IOException("Failed to download manifest $manifestId for depot $depotId", lastError)
+        val causeSummary =
+            lastError
+                ?.message
+                ?.takeIf { it.isNotBlank() }
+                ?.let { " ($it)" }
+                .orEmpty()
+        throw IOException("Failed to download manifest $manifestId for depot $depotId$causeSummary", lastError)
     }
 }

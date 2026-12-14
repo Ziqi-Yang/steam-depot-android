@@ -164,6 +164,10 @@ class SteamAuthManager(
 
     fun resumeSavedSession(silent: Boolean = false) {
         if (clientManager.isLoggedIn) return
+        if (silent && (activeAuthJob?.isActive == true || silentReconnectJob?.isActive == true)) {
+            AppLog.d(TAG, "Silent session resume skipped: auth or reconnect already in progress")
+            return
+        }
         cancelActiveAttempt()
         activeAuthJob =
             scope.launch {
@@ -667,12 +671,17 @@ class SteamAuthManager(
     }
 
     private suspend fun ensureConnected(): Boolean {
+        if (clientManager.isConnected) {
+            return true
+        }
         if (!hasInternetConnection()) {
             _authState.value = AuthState.Error("No active internet connection detected.")
             return false
         }
         return try {
-            clientManager.connect()
+            if (clientManager.connectionState.value != ConnectionState.CONNECTING) {
+                clientManager.connect()
+            }
             withTimeout(CONNECT_TIMEOUT_MS) {
                 clientManager.connectionState.first { state ->
                     state == ConnectionState.CONNECTED || state == ConnectionState.LOGGED_IN
