@@ -64,5 +64,14 @@ class SteamLibraryMergeTest {
 
         val alphaOrder = SteamLibraryMerger.sortGames(afterBatch, LibrarySortMode.NAME)
         assertEquals(listOf(686060, 2868840), alphaOrder.map { it.appId })
+
+        val playtimeOrder = SteamLibraryMerger.sortGames(afterBatch, LibrarySortMode.PLAYTIME)
+        assertEquals(listOf(686060, 2868840), playtimeOrder.map { it.appId })
+
+        val localFirstOrder = SteamLibraryMerger.sortGames(afterBatch, LibrarySortMode.LOCAL_FIRST)
+        assertEquals(listOf(686060, 2868840), localFirstOrder.map { it.appId })
+
+        assertTrue(mew.portraitCoverUrl.endsWith("/686060/library_600x900.jpg"))
+        assertTrue(mew.heroBannerUrl.endsWith("/686060/library_hero.jpg"))
     }
 }

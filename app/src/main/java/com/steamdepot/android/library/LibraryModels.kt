@@ -58,6 +58,12 @@ data class GameSummary(
 ) {
     val headerImageUrl: String
         get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/header.jpg"
+
+    val portraitCoverUrl: String
+        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/library_600x900.jpg"
+
+    val heroBannerUrl: String
+        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/library_hero.jpg"
 }
 
 @Serializable
@@ -79,6 +85,12 @@ data class GameDetails(
 
     val headerImageUrl: String
         get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/header.jpg"
+
+    val portraitCoverUrl: String
+        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/library_600x900.jpg"
+
+    val heroBannerUrl: String
+        get() = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/library_hero.jpg"
 
     val hasCloudSaves: Boolean
         get() = cloudMaxBytes > 0L || cloudSaveRoots.isNotEmpty()

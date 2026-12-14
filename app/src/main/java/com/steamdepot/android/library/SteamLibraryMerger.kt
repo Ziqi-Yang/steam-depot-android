@@ -1,8 +1,12 @@
 package com.steamdepot.android.library
 
-enum class LibrarySortMode {
-    RECENT,
-    NAME,
+enum class LibrarySortMode(
+    val label: String,
+) {
+    RECENT("Recently Played"),
+    PLAYTIME("Most Played"),
+    NAME("Alphabetical (A–Z)"),
+    LOCAL_FIRST("Local First"),
 }
 
 object SteamLibraryMerger {
@@ -67,8 +71,24 @@ object SteamLibraryMerger {
                 )
             }
 
+            LibrarySortMode.PLAYTIME -> {
+                games.sortedWith(
+                    compareByDescending<GameSummary> { it.playtimeMinutes }
+                        .thenByDescending { it.lastPlayedEpochSec }
+                        .thenBy { it.name.lowercase() },
+                )
+            }
+
             LibrarySortMode.NAME -> {
                 games.sortedBy { it.name.lowercase() }
+            }
+
+            LibrarySortMode.LOCAL_FIRST -> {
+                games.sortedWith(
+                    compareByDescending<GameSummary> { it.isDownloaded }
+                        .thenByDescending { it.lastPlayedEpochSec }
+                        .thenBy { it.name.lowercase() },
+                )
             }
         }
 }

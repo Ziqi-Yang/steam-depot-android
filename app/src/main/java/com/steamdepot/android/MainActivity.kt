@@ -2,15 +2,22 @@ package com.steamdepot.android
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.steamdepot.android.storage.StorageSettings
 import com.steamdepot.android.ui.navigation.SteamDepotRoot
 import com.steamdepot.android.ui.theme.SteamDepotTheme
+import com.steamdepot.android.ui.theme.resolveDarkTheme
 
 class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher =
@@ -25,7 +32,34 @@ class MainActivity : ComponentActivity() {
 
         val container = (application as SteamDepotApp).container
         setContent {
-            SteamDepotTheme {
+            val settings by container.storageManager.settings.collectAsStateWithLifecycle(
+                initialValue = StorageSettings(),
+            )
+            val isDark = resolveDarkTheme(settings.themeMode)
+
+            DisposableEffect(isDark) {
+                enableEdgeToEdge(
+                    statusBarStyle =
+                        if (isDark) {
+                            SystemBarStyle.dark(Color.TRANSPARENT)
+                        } else {
+                            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                        },
+                    navigationBarStyle =
+                        if (isDark) {
+                            SystemBarStyle.dark(Color.TRANSPARENT)
+                        } else {
+                            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                        },
+                )
+                onDispose {}
+            }
+
+            SteamDepotTheme(
+                darkTheme = isDark,
+                useDynamicColor = settings.useDynamicColor,
+                amoledDark = settings.amoledDark,
+            ) {
                 SteamDepotRoot(container = container)
             }
         }

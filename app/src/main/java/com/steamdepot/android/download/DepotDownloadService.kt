@@ -66,6 +66,7 @@ class DownloadCoordinator internal constructor(
         private const val TAG = "DownloadCoord"
         private const val ACTIVE_PERSIST_INTERVAL_MS = 3_000L
         private const val MAX_COMPLETED_ENTRIES = 50
+        private const val MAX_SPEED_HISTORY_SAMPLES = 32
         private val json =
             Json {
                 ignoreUnknownKeys = true
@@ -99,6 +100,9 @@ class DownloadCoordinator internal constructor(
     private val lastActivePersistMs = AtomicLong(0L)
     private val _state = MutableStateFlow(loadPersistedState())
     val state: StateFlow<DownloadQueueState> = _state.asStateFlow()
+
+    private val _activeSpeedHistory = MutableStateFlow<List<Long>>(emptyList())
+    val activeSpeedHistory: StateFlow<List<Long>> = _activeSpeedHistory.asStateFlow()
 
     init {
         // If cold-start recovery promoted an interrupted active entry to paused, flush recovered state cleanly
@@ -280,6 +284,7 @@ class DownloadCoordinator internal constructor(
             }
         }
         if (next != null) {
+            _activeSpeedHistory.value = emptyList()
             lastActivePersistMs.set(System.currentTimeMillis())
             persistState()
         }
@@ -288,13 +293,26 @@ class DownloadCoordinator internal constructor(
 
     internal fun updateActive(transform: (TransferRecord) -> TransferRecord) {
         var statusChanged = false
+        var sampledSpeed: Long? = null
         _state.update { current ->
             val act = current.active ?: return@update current
             val updated = transform(act)
             if (updated.status != act.status || updated.activeDepotId != act.activeDepotId) {
                 statusChanged = true
             }
+            if (updated.status == TransferStatus.DOWNLOADING && updated.bytesPerSecond > 0L) {
+                sampledSpeed = updated.bytesPerSecond
+            }
             current.copy(active = updated)
+        }
+        sampledSpeed?.let { bps ->
+            _activeSpeedHistory.update { history ->
+                if (history.size >= MAX_SPEED_HISTORY_SAMPLES) {
+                    history.drop(history.size - MAX_SPEED_HISTORY_SAMPLES + 1) + bps
+                } else {
+                    history + bps
+                }
+            }
         }
         val now = System.currentTimeMillis()
         if (statusChanged || now - lastActivePersistMs.get() >= ACTIVE_PERSIST_INTERVAL_MS) {
@@ -321,6 +339,7 @@ class DownloadCoordinator internal constructor(
             )
         }
         if (pausedRecord != null) {
+            _activeSpeedHistory.value = emptyList()
             persistState()
         }
         return pausedRecord
@@ -376,6 +395,7 @@ class DownloadCoordinator internal constructor(
             }
         }
         if (finishedRecord != null) {
+            _activeSpeedHistory.value = emptyList()
             persistState()
         }
         return finishedRecord

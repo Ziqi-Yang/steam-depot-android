@@ -20,6 +20,40 @@ object Formatters {
 
     fun formatSpeed(bytesPerSecond: Long): String = "${formatBytes(bytesPerSecond)}/s"
 
+    fun formatEta(
+        remainingBytes: Long,
+        bytesPerSecond: Long,
+    ): String {
+        if (remainingBytes <= 0L || bytesPerSecond <= 0L) return ""
+        val totalSeconds = (remainingBytes / bytesPerSecond).coerceAtLeast(1L)
+        val hours = totalSeconds / 3600L
+        val minutes = (totalSeconds % 3600L) / 60L
+        val seconds = totalSeconds % 60L
+        return when {
+            hours > 0L -> "~${hours}h ${minutes}m"
+            minutes > 0L -> "~${minutes}m ${seconds}s"
+            else -> "~${seconds}s"
+        }
+    }
+
+    fun formatPlaytime(minutes: Int): String {
+        if (minutes <= 0) return ""
+        if (minutes < 60) return "${minutes}m played"
+        val hours = minutes / 60.0
+        return if (hours >= 100.0) {
+            String.format(Locale.US, "%.0fh played", hours)
+        } else {
+            String.format(Locale.US, "%.1fh played", hours)
+        }
+    }
+
+    fun formatCountdown(remainingSeconds: Int): String {
+        val clamped = remainingSeconds.coerceAtLeast(0)
+        val mins = clamped / 60
+        val secs = clamped % 60
+        return String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
+
     fun formatTimestamp(epochMillis: Long): String {
         if (epochMillis <= 0L) return "Unknown"
         val now = System.currentTimeMillis()

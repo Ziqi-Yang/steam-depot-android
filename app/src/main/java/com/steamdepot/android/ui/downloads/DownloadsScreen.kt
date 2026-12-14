@@ -1,9 +1,13 @@
 package com.steamdepot.android.ui.downloads
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -15,11 +19,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -28,11 +34,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,7 +49,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,11 +65,14 @@ import com.steamdepot.android.download.AppDownloadRequest
 import com.steamdepot.android.download.DownloadQueueState
 import com.steamdepot.android.download.TransferRecord
 import com.steamdepot.android.download.TransferStatus
+import com.steamdepot.android.storage.StorageVolumeStats
 import com.steamdepot.android.ui.components.AllFilesAccessDialog
-import com.steamdepot.android.ui.components.BorderedContainer
+import com.steamdepot.android.ui.components.ExpressiveSurfaceCard
+import com.steamdepot.android.ui.components.GameCoverArtwork
 import com.steamdepot.android.ui.components.SectionLabel
 import com.steamdepot.android.ui.components.StatusPill
-import com.steamdepot.android.ui.theme.LocalMaritimePalette
+import com.steamdepot.android.ui.components.groupedCardShape
+import com.steamdepot.android.ui.theme.DepotTheme
 import com.steamdepot.android.ui.theme.SteamDepotTheme
 import com.steamdepot.android.util.Formatters
 
@@ -86,8 +99,11 @@ private sealed class RemovalTarget {
 @Composable
 fun DownloadsScreen(
     queueState: DownloadQueueState,
+    activeSpeedHistory: List<Long>,
     storageRootPath: String,
+    storageStats: StorageVolumeStats?,
     hasAllFilesAccess: Boolean,
+    onOpenGame: (Int) -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onPauseActive: () -> Unit,
     onResumePaused: (String) -> Unit,
@@ -100,7 +116,8 @@ fun DownloadsScreen(
     onVerifyCompleted: (String) -> Unit,
     onRemoveCompleted: (id: String, deleteFiles: Boolean) -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
     var removalTarget by remember { mutableStateOf<RemovalTarget?>(null) }
     var deleteFilesChecked by rememberSaveable { mutableStateOf(true) }
     var showPermissionGate by rememberSaveable { mutableStateOf(false) }
@@ -109,15 +126,13 @@ fun DownloadsScreen(
         modifier =
             Modifier
                 .fillMaxSize()
-                .background(palette.bg),
+                .background(colors.surface)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Column(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        // Header + Storage Capacity card matching Paper Artboard 05
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -126,28 +141,28 @@ fun DownloadsScreen(
                 Text(
                     text = "Downloads",
                     style = MaterialTheme.typography.headlineLarge,
-                    color = MaterialTheme.colorScheme.onBackground,
+                    color = colors.onSurface,
                 )
                 val (badgeText, badgeFg, badgeBg) =
                     when {
                         queueState.activeCount > 0 -> {
-                            Triple("${queueState.activeCount} ACTIVE", palette.secondary, palette.secondarySoft)
+                            Triple("${queueState.activeCount} ACTIVE", colors.onPrimaryContainer, colors.primaryContainer)
                         }
 
                         queueState.pausedCount > 0 -> {
-                            Triple("${queueState.pausedCount} PAUSED", palette.warning, palette.warningSoft)
+                            Triple("${queueState.pausedCount} PAUSED", semantic.warning, semantic.warningSoft)
                         }
 
                         queueState.failed.isNotEmpty() -> {
-                            Triple("${queueState.failed.size} FAILED", palette.danger, palette.dangerSoft)
+                            Triple("${queueState.failed.size} FAILED", semantic.danger, semantic.dangerSoft)
                         }
 
                         queueState.completed.isNotEmpty() -> {
-                            Triple("${queueState.completed.size} READY", palette.success, palette.successSoft)
+                            Triple("${queueState.completed.size} READY", semantic.success, semantic.successSoft)
                         }
 
                         else -> {
-                            Triple("IDLE", palette.muted, palette.surface)
+                            Triple("IDLE", colors.onSurfaceVariant, colors.surfaceContainer)
                         }
                     }
                 StatusPill(
@@ -157,92 +172,136 @@ fun DownloadsScreen(
                 )
             }
 
-            Row(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.surface)
-                        .clickable(enabled = !hasAllFilesAccess, onClick = onRequestAllFilesAccess)
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            ExpressiveSurfaceCard(
+                shape = RoundedCornerShape(18.dp),
+                onClick = if (!hasAllFilesAccess) onRequestAllFilesAccess else null,
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = if (hasAllFilesAccess) "Download Directory · All Files Access" else "All Files Access Required",
-                        style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text =
+                                if (storageStats != null) {
+                                    "${Formatters.formatBytes(storageStats.freeBytes)} free · Internal Storage"
+                                } else if (hasAllFilesAccess) {
+                                    "Download Directory · Ready"
+                                } else {
+                                    "All Files Access Required"
+                                },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
+                        StatusPill(
+                            text = if (hasAllFilesAccess) "GRANTED" else "GRANT",
+                            textColor = if (hasAllFilesAccess) semantic.success else semantic.warning,
+                            backgroundColor = if (hasAllFilesAccess) semantic.successSoft else semantic.warningSoft,
+                        )
+                    }
+                    if (storageStats != null) {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceContainerHigh),
+                        ) {
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth(storageStats.usedFraction)
+                                        .height(5.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (storageStats.usedFraction > 0.9f) semantic.warning else colors.secondary,
+                                        ),
+                            )
+                        }
+                    }
                     Text(
                         text = storageRootPath,
                         style = MaterialTheme.typography.labelSmall,
-                        color = palette.muted,
+                        color = colors.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                StatusPill(
-                    text = if (hasAllFilesAccess) "GRANTED" else "GRANT",
-                    textColor = if (hasAllFilesAccess) palette.success else palette.warning,
-                    backgroundColor = if (hasAllFilesAccess) palette.successSoft else palette.warningSoft,
-                )
             }
         }
 
-        HorizontalDivider(color = palette.border)
+        val hasAnyTransfers =
+            queueState.active != null ||
+                queueState.paused.isNotEmpty() ||
+                queueState.failed.isNotEmpty() ||
+                queueState.queued.isNotEmpty() ||
+                queueState.completed.isNotEmpty()
 
-        Column(
-            modifier =
-                Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            val hasAnyTransfers =
-                queueState.active != null ||
-                    queueState.paused.isNotEmpty() ||
-                    queueState.failed.isNotEmpty() ||
-                    queueState.queued.isNotEmpty() ||
-                    queueState.completed.isNotEmpty()
-
-            val active = queueState.active
-            if (active != null) {
-                ActiveTransferHeroCard(
-                    record = active,
-                    onPause = onPauseActive,
-                    onCancel = {
-                        deleteFilesChecked = true
-                        removalTarget = RemovalTarget.CancelActive(active)
-                    },
-                )
-            } else if (!hasAnyTransfers) {
-                BorderedContainer(backgroundColor = palette.surface) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+        val active = queueState.active
+        if (active != null) {
+            ActiveTransferHeroCard(
+                record = active,
+                speedHistory = activeSpeedHistory,
+                onOpenGame = { onOpenGame(active.request.appId) },
+                onPause = onPauseActive,
+                onCancel = {
+                    deleteFilesChecked = true
+                    removalTarget = RemovalTarget.CancelActive(active)
+                },
+            )
+        } else if (!hasAnyTransfers) {
+            ExpressiveSurfaceCard(shape = RoundedCornerShape(22.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(colors.primaryContainer),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "No depot downloads yet",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                        Text(
-                            text = "Select any owned game in Library to pull its game depot files to shared storage.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.muted,
+                        Icon(
+                            imageVector = Icons.Rounded.DownloadDone,
+                            contentDescription = null,
+                            tint = colors.onPrimaryContainer,
+                            modifier = Modifier.size(26.dp),
                         )
                     }
+                    Text(
+                        text = "No depot downloads yet",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.onSurface,
+                    )
+                    Text(
+                        text = "Pick any owned game in Library to pull its PC game depot files directly into shared storage.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
                 }
             }
+        }
 
-            if (queueState.paused.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionLabel("Paused (${queueState.paused.size})")
-                    queueState.paused.forEach { pausedItem ->
+        if (queueState.paused.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionLabel("Paused · ${queueState.paused.size}", modifier = Modifier.padding(horizontal = 4.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    queueState.paused.forEachIndexed { idx, pausedItem ->
                         PausedTransferCard(
                             record = pausedItem,
+                            shape = groupedCardShape(idx, queueState.paused.size),
+                            onOpenGame = { onOpenGame(pausedItem.request.appId) },
                             onResume = {
                                 if (hasAllFilesAccess) {
                                     onResumePaused(pausedItem.id)
@@ -258,13 +317,17 @@ fun DownloadsScreen(
                     }
                 }
             }
+        }
 
-            if (queueState.failed.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionLabel("Needs Attention (${queueState.failed.size})")
-                    queueState.failed.forEach { failedItem ->
+        if (queueState.failed.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionLabel("Needs Attention · ${queueState.failed.size}", modifier = Modifier.padding(horizontal = 4.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    queueState.failed.forEachIndexed { idx, failedItem ->
                         FailedTransferCard(
                             record = failedItem,
+                            shape = groupedCardShape(idx, queueState.failed.size),
+                            onOpenGame = { onOpenGame(failedItem.request.appId) },
                             onRetry = {
                                 if (hasAllFilesAccess) {
                                     onRetryFailed(failedItem.id)
@@ -280,31 +343,52 @@ fun DownloadsScreen(
                     }
                 }
             }
+        }
 
-            if (queueState.queued.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionLabel("Queued (${queueState.queued.size})")
-                    queueState.queued.forEach { item ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+        if (queueState.queued.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionLabel("Queued · ${queueState.queued.size}", modifier = Modifier.padding(horizontal = 4.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    queueState.queued.forEachIndexed { idx, item ->
+                        ExpressiveSurfaceCard(
+                            shape = groupedCardShape(idx, queueState.queued.size),
+                            onClick = { onOpenGame(item.request.appId) },
                         ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = item.request.gameName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onBackground,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                GameCoverArtwork(
+                                    appId = item.request.appId,
+                                    name = item.request.gameName,
+                                    primaryUrl =
+                                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
+                                            "${item.request.appId}/header.jpg",
+                                    modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                                    monogramFontSizeSp = 10,
                                 )
-                                Text(
-                                    text = "${item.request.os} · ${item.request.branch} · App ${item.request.appId}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.muted,
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = item.request.gameName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "${item.request.os.replaceFirstChar(
+                                            Char::uppercase,
+                                        )} · ${item.request.branch} · App ${item.request.appId}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 TextButton(
                                     onClick = {
                                         if (hasAllFilesAccess) {
@@ -316,22 +400,38 @@ fun DownloadsScreen(
                                 ) {
                                     Text("Start")
                                 }
-                                TextButton(onClick = { onRemoveQueued(item.id) }) {
-                                    Text("Remove")
+                                Box(
+                                    modifier =
+                                        Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.surfaceContainer)
+                                            .clickable { onRemoveQueued(item.id) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Remove from queue",
+                                        tint = colors.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
+                                    )
                                 }
                             }
                         }
-                        HorizontalDivider(color = palette.border)
                     }
                 }
             }
+        }
 
-            if (queueState.completed.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionLabel("Downloaded (${queueState.completed.size})")
-                    queueState.completed.forEach { doneItem ->
+        if (queueState.completed.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionLabel("Downloaded · ${queueState.completed.size}", modifier = Modifier.padding(horizontal = 4.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    queueState.completed.forEachIndexed { idx, doneItem ->
                         CompletedTransferCard(
                             record = doneItem,
+                            shape = groupedCardShape(idx, queueState.completed.size),
+                            onOpenGame = { onOpenGame(doneItem.request.appId) },
                             onVerify = {
                                 if (hasAllFilesAccess) {
                                     onVerifyCompleted(doneItem.id)
@@ -389,16 +489,16 @@ fun DownloadsScreen(
                     Text(
                         text = dialogMessage,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = palette.muted,
+                        color = colors.onSurfaceVariant,
                     )
                     Row(
                         modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(palette.surface)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.surfaceContainer)
                                 .clickable { deleteFilesChecked = !deleteFilesChecked }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Checkbox(
@@ -414,12 +514,12 @@ fun DownloadsScreen(
                                         "Delete downloaded & partial files"
                                     },
                                 style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onBackground,
+                                color = colors.onSurface,
                             )
                             Text(
                                 text = targetRecord.request.installDirectory,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = palette.muted,
+                                color = colors.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -439,7 +539,8 @@ fun DownloadsScreen(
                             is RemovalTarget.RemoveCompleted -> onRemoveCompleted(pendingRemoval.record.id, shouldDelete)
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = semantic.danger, contentColor = Color.White),
                 ) {
                     Text(confirmLabel)
                 }
@@ -467,27 +568,48 @@ fun DownloadsScreen(
 @Composable
 private fun ActiveTransferHeroCard(
     record: TransferRecord,
+    speedHistory: List<Long>,
+    onOpenGame: () -> Unit,
     onPause: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
+    val semantic = DepotTheme.colors
     val percent = (record.progressFraction * 100).toInt().coerceIn(0, 100)
+    val animatedProgress by animateFloatAsState(
+        targetValue = record.progressFraction.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 250),
+        label = "heroProgress",
+    )
+    val remainingBytes = (record.totalBytes - record.downloadedBytes).coerceAtLeast(0L)
+    val eta = Formatters.formatEta(remainingBytes, record.bytesPerSecond)
+    val totalStr = if (record.totalBytes > 0L) Formatters.formatBytes(record.totalBytes) else "—"
 
     Column(
         modifier =
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(palette.heroCardBg)
+                .clip(RoundedCornerShape(24.dp))
+                .background(semantic.heroCardBg)
+                .border(1.dp, semantic.heroCardBorder, RoundedCornerShape(24.dp))
                 .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenGame),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            GameCoverArtwork(
+                appId = record.request.appId,
+                name = record.request.gameName,
+                primaryUrl = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)),
+                monogramFontSizeSp = 11,
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
                     text = record.request.gameName,
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
@@ -500,7 +622,7 @@ private fun ActiveTransferHeroCard(
                 Text(
                     text = "$depotStr${record.request.os.replaceFirstChar(Char::uppercase)} · ${record.request.branch}$hostStr",
                     style = MaterialTheme.typography.labelSmall,
-                    color = palette.heroCardSubtle,
+                    color = semantic.heroCardSubtle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -513,50 +635,91 @@ private fun ActiveTransferHeroCard(
                         else -> "$percent%"
                     },
                 style = MaterialTheme.typography.headlineMedium,
-                color = Color.White,
+                color = semantic.heroCardAccent,
             )
         }
 
-        if (
-            (record.status == TransferStatus.PREPARING || record.status == TransferStatus.VALIDATING) &&
-            record.progressFraction <= 0f
+        // Live throughput sparkline panel matching Paper Artboard 05
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF101B29))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)),
-                color = palette.heroCardAccent,
-                trackColor = palette.heroCardTrack,
-            )
-        } else {
-            LinearProgressIndicator(
-                progress = { record.progressFraction.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)),
-                color = palette.heroCardAccent,
-                trackColor = palette.heroCardTrack,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text =
+                        when {
+                            record.bytesPerSecond > 0L -> Formatters.formatSpeed(record.bytesPerSecond)
+                            record.status == TransferStatus.VALIDATING -> "Validating..."
+                            record.status == TransferStatus.PREPARING -> "Connecting..."
+                            else -> "0 B/s"
+                        },
+                    style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold),
+                    color = semantic.heroCardAccent,
+                )
+                val rightTelemetry =
+                    buildList {
+                        if (eta.isNotBlank()) add("$eta left")
+                        add("${Formatters.formatBytes(record.downloadedBytes)} / $totalStr")
+                    }.joinToString(" · ")
+                Text(
+                    text = rightTelemetry,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF95A7BC),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            ThroughputSparkline(
+                samples = speedHistory,
+                lineColor = semantic.heroCardAccent,
+                modifier = Modifier.fillMaxWidth().height(34.dp),
             )
         }
 
-        val totalStr = if (record.totalBytes > 0L) Formatters.formatBytes(record.totalBytes) else "—"
-        val speedStr = if (record.bytesPerSecond > 0L) " · ${Formatters.formatSpeed(record.bytesPerSecond)}" else ""
-        Text(
-            text = "${Formatters.formatBytes(record.downloadedBytes)} / $totalStr$speedStr",
-            style = MaterialTheme.typography.labelSmall,
-            color = Color(0xFFC9DCEF),
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (
+                (record.status == TransferStatus.PREPARING || record.status == TransferStatus.VALIDATING) &&
+                record.progressFraction <= 0f
+            ) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                    color = semantic.heroCardAccent,
+                    trackColor = semantic.heroCardTrack,
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { animatedProgress },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                    color = semantic.heroCardAccent,
+                    trackColor = semantic.heroCardTrack,
+                )
+            }
 
-        if (record.currentFile.isNotBlank()) {
-            val prefix =
-                when (record.status) {
-                    TransferStatus.PREPARING -> ""
-                    TransferStatus.VALIDATING -> "Verifying: "
-                    else -> "Writing: "
-                }
-            Text(
-                text = "$prefix${record.currentFile}",
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.heroCardSubtle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (record.currentFile.isNotBlank()) {
+                val prefix =
+                    when (record.status) {
+                        TransferStatus.PREPARING -> ""
+                        TransferStatus.VALIDATING -> "Verifying: "
+                        else -> "Writing: "
+                    }
+                Text(
+                    text = "$prefix${record.currentFile}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = semantic.heroCardSubtle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
 
         Row(
@@ -567,49 +730,48 @@ private fun ActiveTransferHeroCard(
                 modifier =
                     Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(palette.heroCardAccent.copy(alpha = 0.22f))
-                        .border(1.dp, palette.heroCardAccent.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                        .clickable(onClick = onPause)
-                        .padding(vertical = 8.dp),
+                        .height(42.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF0F3A66))
+                        .clickable(onClick = onPause),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Pause,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = Color(0xFFD6EBFF),
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = "Pause",
-                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
-                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color(0xFFD6EBFF),
                 )
             }
             Row(
                 modifier =
                     Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(palette.heroCardTrack)
-                        .clickable(onClick = onCancel)
-                        .padding(vertical = 8.dp),
+                        .height(42.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF233040))
+                        .clickable(onClick = onCancel),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = Color(0xFFE8F0F8),
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = "Cancel",
-                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
-                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color(0xFFE8F0F8),
                 )
             }
         }
@@ -617,15 +779,89 @@ private fun ActiveTransferHeroCard(
 }
 
 @Composable
+private fun ThroughputSparkline(
+    samples: List<Long>,
+    lineColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+
+        if (samples.size < 2) {
+            val midY = h * 0.72f
+            drawLine(
+                color = lineColor.copy(alpha = 0.35f),
+                start =
+                    androidx.compose.ui.geometry
+                        .Offset(0f, midY),
+                end =
+                    androidx.compose.ui.geometry
+                        .Offset(w, midY),
+                strokeWidth = 2.dp.toPx(),
+                cap = StrokeCap.Round,
+            )
+            return@Canvas
+        }
+
+        val maxVal = samples.maxOrNull()?.coerceAtLeast(1L) ?: 1L
+        val topPad = 4.dp.toPx()
+        val bottomPad = 2.dp.toPx()
+        val usableH = (h - topPad - bottomPad).coerceAtLeast(1f)
+        val stepX = w / (samples.size - 1).coerceAtLeast(1)
+
+        val linePath = Path()
+        val fillPath = Path()
+        samples.forEachIndexed { idx, value ->
+            val x = idx * stepX
+            val normalized = (value.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
+            val y = topPad + usableH * (1f - normalized)
+            if (idx == 0) {
+                linePath.moveTo(x, y)
+                fillPath.moveTo(x, h)
+                fillPath.lineTo(x, y)
+            } else {
+                linePath.lineTo(x, y)
+                fillPath.lineTo(x, y)
+            }
+        }
+        fillPath.lineTo(w, h)
+        fillPath.close()
+
+        drawPath(
+            path = fillPath,
+            brush =
+                Brush.verticalGradient(
+                    colors = listOf(lineColor.copy(alpha = 0.25f), Color.Transparent),
+                ),
+        )
+        drawPath(
+            path = linePath,
+            color = lineColor,
+            style =
+                Stroke(
+                    width = 2.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                ),
+        )
+    }
+}
+
+@Composable
 private fun PausedTransferCard(
     record: TransferRecord,
+    shape: RoundedCornerShape,
+    onOpenGame: () -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
     val percent = (record.progressFraction * 100).toInt().coerceIn(0, 100)
 
-    BorderedContainer(backgroundColor = palette.surface) {
+    ExpressiveSurfaceCard(shape = shape, onClick = onOpenGame) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -633,13 +869,20 @@ private fun PausedTransferCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                GameCoverArtwork(
+                    appId = record.request.appId,
+                    name = record.request.gameName,
+                    primaryUrl = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                    modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                    monogramFontSizeSp = 10,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = record.request.gameName,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onBackground,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -649,7 +892,7 @@ private fun PausedTransferCard(
                             "${Formatters.formatBytes(record.downloadedBytes)} / $totalStr · " +
                                 "${record.request.os.replaceFirstChar(Char::uppercase)} · ${record.request.branch}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = palette.muted,
+                        color = colors.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -657,40 +900,35 @@ private fun PausedTransferCard(
                         Text(
                             text = record.currentFile,
                             style = MaterialTheme.typography.labelSmall,
-                            color = palette.warning,
+                            color = semantic.warning,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
                 StatusPill(
-                    text = "$percent% PAUSED",
-                    textColor = palette.warning,
-                    backgroundColor = palette.warningSoft,
+                    text = "$percent%",
+                    textColor = semantic.warning,
+                    backgroundColor = semantic.warningSoft,
                 )
             }
 
             LinearProgressIndicator(
                 progress = { record.progressFraction.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(999.dp)),
-                color = palette.warning,
-                trackColor = palette.border,
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                color = semantic.warning,
+                trackColor = colors.surfaceContainerHigh,
             )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Button(
                     onClick = onResume,
-                    modifier = Modifier.weight(1f).height(40.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    colors =
-                        ButtonDefaults.buttonColors(
-                            containerColor = palette.primary,
-                            contentColor = palette.onPrimary,
-                        ),
+                    modifier = Modifier.weight(1f).height(38.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    shape = CircleShape,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.PlayArrow,
@@ -700,19 +938,21 @@ private fun PausedTransferCard(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Resume", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                OutlinedButton(
-                    onClick = onCancel,
-                    modifier = Modifier.weight(1f).height(40.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(8.dp),
+                Box(
+                    modifier =
+                        Modifier
+                            .size(width = 44.dp, height = 38.dp)
+                            .clip(CircleShape)
+                            .background(colors.surfaceContainer)
+                            .clickable(onClick = onCancel),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+                        contentDescription = "Cancel paused download",
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp),
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Cancel", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -722,11 +962,14 @@ private fun PausedTransferCard(
 @Composable
 private fun FailedTransferCard(
     record: TransferRecord,
+    shape: RoundedCornerShape,
+    onOpenGame: () -> Unit,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
-    BorderedContainer(backgroundColor = palette.surface) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
+    ExpressiveSurfaceCard(shape = shape, onClick = onOpenGame) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -734,45 +977,47 @@ private fun FailedTransferCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                GameCoverArtwork(
+                    appId = record.request.appId,
+                    name = record.request.gameName,
+                    primaryUrl = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                    modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                    monogramFontSizeSp = 10,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = record.request.gameName,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onBackground,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = record.errorMessage ?: "Transfer interrupted. Tap Retry to resume.",
                         style = MaterialTheme.typography.labelSmall,
-                        color = palette.danger,
+                        color = semantic.danger,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 StatusPill(
                     text = "FAILED",
-                    textColor = palette.danger,
-                    backgroundColor = palette.dangerSoft,
+                    textColor = semantic.danger,
+                    backgroundColor = semantic.dangerSoft,
                 )
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Button(
                     onClick = onRetry,
-                    modifier = Modifier.weight(1f).height(40.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    colors =
-                        ButtonDefaults.buttonColors(
-                            containerColor = palette.primary,
-                            contentColor = palette.onPrimary,
-                        ),
+                    modifier = Modifier.weight(1f).height(38.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    shape = CircleShape,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -782,19 +1027,21 @@ private fun FailedTransferCard(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Retry", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                OutlinedButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f).height(40.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(8.dp),
+                Box(
+                    modifier =
+                        Modifier
+                            .size(width = 44.dp, height = 38.dp)
+                            .clip(CircleShape)
+                            .background(colors.surfaceContainer)
+                            .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+                        contentDescription = "Dismiss failed transfer",
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp),
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Remove", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -804,11 +1051,14 @@ private fun FailedTransferCard(
 @Composable
 private fun CompletedTransferCard(
     record: TransferRecord,
+    shape: RoundedCornerShape,
+    onOpenGame: () -> Unit,
     onVerify: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
-    BorderedContainer(backgroundColor = palette.surface) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
+    ExpressiveSurfaceCard(shape = shape, onClick = onOpenGame) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -816,13 +1066,20 @@ private fun CompletedTransferCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                GameCoverArtwork(
+                    appId = record.request.appId,
+                    name = record.request.gameName,
+                    primaryUrl = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                    modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                    monogramFontSizeSp = 10,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = record.request.gameName,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onBackground,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -835,55 +1092,60 @@ private fun CompletedTransferCard(
                     Text(
                         text = "$sizePart${record.request.os.replaceFirstChar(Char::uppercase)} · ${record.request.branch}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = palette.muted,
+                        color = colors.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = record.request.installDirectory,
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = palette.muted,
+                        color = colors.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 StatusPill(
                     text = "READY",
-                    textColor = palette.success,
-                    backgroundColor = palette.successSoft,
+                    textColor = semantic.success,
+                    backgroundColor = semantic.successSoft,
                 )
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = onVerify,
-                    modifier = Modifier.weight(1f).height(38.dp),
+                    modifier = Modifier.weight(1f).height(36.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = CircleShape,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.VerifiedUser,
                         contentDescription = null,
                         modifier = Modifier.size(15.dp),
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text("Verify", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = onRemove,
-                    modifier = Modifier.weight(1f).height(38.dp),
+                    modifier = Modifier.weight(1f).height(36.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = CircleShape,
+                    colors =
+                        ButtonDefaults.filledTonalButtonColors(
+                            containerColor = colors.surfaceContainer,
+                            contentColor = colors.onSurfaceVariant,
+                        ),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteOutline,
                         contentDescription = null,
                         modifier = Modifier.size(15.dp),
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text("Remove", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -893,8 +1155,8 @@ private fun CompletedTransferCard(
 
 @Preview(showBackground = true)
 @Composable
-fun DownloadsScreenPreview() {
-    SteamDepotTheme(darkTheme = false) {
+fun DownloadsScreenDarkPreview() {
+    SteamDepotTheme(darkTheme = true) {
         DownloadsScreen(
             queueState =
                 DownloadQueueState(
@@ -909,6 +1171,7 @@ fun DownloadsScreenPreview() {
                             bytesPerSecond = 18_400_000L,
                             currentFile = "data/SlayTheSpire2.pck",
                             activeDepotId = 2868841,
+                            activeHost = "Shanghai",
                         ),
                     paused =
                         listOf(
@@ -932,8 +1195,11 @@ fun DownloadsScreenPreview() {
                             ),
                         ),
                 ),
+            activeSpeedHistory = listOf(5_000_000L, 9_000_000L, 12_000_000L, 16_000_000L, 18_400_000L, 17_800_000L, 19_200_000L),
             storageRootPath = "/storage/emulated/0/Download/SteamDepot",
+            storageStats = StorageVolumeStats(freeBytes = 48_200_000_000L, totalBytes = 128_000_000_000L),
             hasAllFilesAccess = true,
+            onOpenGame = {},
             onRequestAllFilesAccess = {},
             onPauseActive = {},
             onResumePaused = {},

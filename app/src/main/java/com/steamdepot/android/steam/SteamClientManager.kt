@@ -1,6 +1,7 @@
 package com.steamdepot.android.steam
 
 import android.content.Context
+import com.steamdepot.android.SteamDepotApp
 import com.steamdepot.android.logging.AppLog
 import com.steamdepot.android.steam.transport.StableWebSocketConnection
 import `in`.dragonbra.javasteam.networking.steam3.IConnectionFactory
@@ -170,6 +171,7 @@ class SteamClientManager(
     }
 
     fun connect() {
+        SteamDepotApp.ensureBouncyCastleInstalled()
         startCallbackLoop()
         val firstServer =
             synchronized(connectLock) {

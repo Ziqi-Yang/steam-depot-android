@@ -2,6 +2,10 @@ package com.steamdepot.android.ui.detail
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,39 +19,51 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -57,7 +73,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -70,18 +87,24 @@ import com.steamdepot.android.cloud.CloudSyncEntry
 import com.steamdepot.android.cloud.CloudUploadCandidate
 import com.steamdepot.android.cloud.SaveSnapshot
 import com.steamdepot.android.cloud.SaveSyncState
+import com.steamdepot.android.library.BranchInfo
 import com.steamdepot.android.library.GameDetails
 import com.steamdepot.android.ui.components.AllFilesAccessDialog
-import com.steamdepot.android.ui.components.BorderedContainer
-import com.steamdepot.android.ui.components.DirectoryPickerDialog
-import com.steamdepot.android.ui.components.GameThumbnail
+import com.steamdepot.android.ui.components.DetailSectionSkeleton
+import com.steamdepot.android.ui.components.DirectoryPickerSheet
+import com.steamdepot.android.ui.components.ExpressiveSegmentedPills
+import com.steamdepot.android.ui.components.ExpressiveSurfaceCard
+import com.steamdepot.android.ui.components.GameCoverArtwork
 import com.steamdepot.android.ui.components.SectionLabel
-import com.steamdepot.android.ui.components.SegmentedTabs
+import com.steamdepot.android.ui.components.SegmentedTabItem
 import com.steamdepot.android.ui.components.StatusPill
-import com.steamdepot.android.ui.theme.LocalMaritimePalette
+import com.steamdepot.android.ui.components.expressiveCardColor
+import com.steamdepot.android.ui.components.groupedCardShape
+import com.steamdepot.android.ui.theme.DepotTheme
 import com.steamdepot.android.util.Formatters
 import java.io.File
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GameDetailScreen(
     state: GameDetailUiState,
@@ -91,10 +114,13 @@ fun GameDetailScreen(
     listSubdirectories: (File) -> List<File>,
     onRequestAllFilesAccess: () -> Unit,
     onBack: () -> Unit,
+    onForceRefresh: () -> Unit,
     onSelectOs: (String) -> Unit,
     onSelectBranch: (String) -> Unit,
     onBranchPasswordChange: (String) -> Unit,
     onToggleDepot: (Int) -> Unit,
+    onSelectAllDepots: () -> Unit,
+    onClearDepots: () -> Unit,
     onTogglePinManifest: () -> Unit,
     onSetPinnedManifest: (Int, String) -> Unit,
     onToggleVerify: (Boolean) -> Unit,
@@ -113,18 +139,46 @@ fun GameDetailScreen(
     onRefreshCloud: () -> Unit,
     onDismissMessage: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
     var activeTab by rememberSaveable { mutableIntStateOf(0) }
     var showPermissionGate by rememberSaveable { mutableStateOf(false) }
     var showInstallDirPicker by rememberSaveable { mutableStateOf(false) }
+    var showBranchSheet by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteEntries by remember { mutableStateOf<List<CloudSyncEntry>?>(null) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val depotsScrollState = rememberScrollState()
 
     val folderPicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) onBindSaveTreeUri(uri)
         }
 
+    LaunchedEffect(state.statusMessage, state.errorMessage) {
+        val message = state.errorMessage ?: state.statusMessage
+        if (message != null) {
+            snackbarHostState.showSnackbar(message)
+            onDismissMessage()
+        }
+    }
+
     val details = state.details
+    val summary = state.summary
+    val displayTitle = details?.name ?: summary?.name ?: "App ${state.appId}"
+    val displayDeveloper = details?.developer?.takeIf { it.isNotBlank() } ?: summary?.developer.orEmpty()
+    val displayBuildId = details?.latestBuildId?.takeIf { it > 0L } ?: summary?.latestBuildId ?: 0L
+    val hasCloud = details?.hasCloudSaves ?: summary?.hasCloudSaves ?: false
+    val playtimeStr = Formatters.formatPlaytime(summary?.playtimeMinutes ?: 0)
+    val heroBannerUrl =
+        details?.heroBannerUrl
+            ?: summary?.heroBannerUrl
+            ?: "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${state.appId}/library_hero.jpg"
+    val headerImageUrl =
+        details?.headerImageUrl
+            ?: summary?.headerImageUrl
+            ?: "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${state.appId}/header.jpg"
+
     val availablePlatforms = details?.availablePlatforms ?: GameDetails.CANONICAL_PLATFORMS
     val selectedDepots =
         details
@@ -134,19 +188,26 @@ fun GameDetailScreen(
     val estimatedSizeBytes = selectedDepots.sumOf { it.maxSizeBytes }
     val pushCount = CloudDiffCalculator.buildPushPlan(state.cloudEntries).size
     val hasDownloadableDepots = details == null || (availablePlatforms.isNotEmpty() && state.selectedDepotIds.isNotEmpty())
+    val useExpandedHero = activeTab == 0 && depotsScrollState.value < 180
 
     Scaffold(
-        containerColor = palette.bg,
-        // Outer SteamDepotRoot Scaffold already handles system bar insets
+        containerColor = colors.surface,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         bottomBar = {
             when (activeTab) {
                 0 -> {
-                    Column(modifier = Modifier.fillMaxWidth().background(palette.bg)) {
-                        HorizontalDivider(color = palette.border)
+                    Column(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(expressiveCardColor())
+                                .navigationBarsPadding(),
+                    ) {
+                        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.7f))
                         Column(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             val sizePart =
@@ -156,7 +217,7 @@ fun GameDetailScreen(
                                 when {
                                     details != null && availablePlatforms.isEmpty() -> "No Downloadable Depots"
                                     details != null && state.selectedDepotIds.isEmpty() -> "Select at Least 1 Depot"
-                                    else -> "Download$sizePart ($osLabel)"
+                                    else -> "Download$sizePart · $osLabel"
                                 }
                             Button(
                                 onClick = {
@@ -168,18 +229,14 @@ fun GameDetailScreen(
                                 },
                                 enabled = !state.isLoadingDetails && hasDownloadableDepots,
                                 modifier = Modifier.fillMaxWidth().height(50.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                colors =
-                                    ButtonDefaults.buttonColors(
-                                        containerColor = palette.primary,
-                                        contentColor = palette.onPrimary,
-                                    ),
+                                shape = CircleShape,
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Download,
                                     contentDescription = null,
-                                    modifier = Modifier.size(18.dp).padding(end = 4.dp),
+                                    modifier = Modifier.size(18.dp),
                                 )
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = buttonText,
                                     style = MaterialTheme.typography.labelLarge.copy(fontSize = 15.sp),
@@ -190,14 +247,14 @@ fun GameDetailScreen(
                             Text(
                                 text =
                                     if (!hasAllFilesAccess) {
-                                        "All Files Access will be requested before downloading to Download/"
+                                        "All Files Access will be requested before downloading"
                                     } else if (state.verifyChecksums) {
                                         "SHA-1 verified · Foreground service"
                                     } else {
                                         "Fast transfer · Foreground service"
                                     },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (!hasAllFilesAccess) palette.warning else palette.muted,
+                                color = if (!hasAllFilesAccess) semantic.warning else colors.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
                             )
                         }
@@ -207,10 +264,16 @@ fun GameDetailScreen(
                 1 -> {
                     val pullEnabled = state.cloudOperationLabel == null && state.cloudEntries.any { it.cloudFile != null }
                     val pushEnabled = state.cloudOperationLabel == null && pushCount > 0
-                    Column(modifier = Modifier.fillMaxWidth().background(palette.bg)) {
-                        HorizontalDivider(color = palette.border)
+                    Column(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(expressiveCardColor())
+                                .navigationBarsPadding(),
+                    ) {
+                        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.7f))
                         Column(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
@@ -222,37 +285,37 @@ fun GameDetailScreen(
                                     onClick = onPullCloudSaves,
                                     enabled = pullEnabled,
                                     modifier = Modifier.weight(1f).height(48.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors =
-                                        ButtonDefaults.buttonColors(
-                                            containerColor = palette.primary,
-                                            contentColor = palette.onPrimary,
-                                        ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    shape = CircleShape,
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudDownload,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Pull from Cloud",
+                                        text = "Pull Cloud",
                                         maxLines = 1,
                                         softWrap = false,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                OutlinedButton(
+                                FilledTonalButton(
                                     onClick = onRequestPushReview,
                                     enabled = pushEnabled,
                                     modifier = Modifier.weight(1f).height(48.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border =
-                                        ButtonDefaults
-                                            .outlinedButtonBorder(enabled = pushEnabled)
-                                            .copy(
-                                                brush = SolidColor(if (pushEnabled) palette.primary else palette.border),
-                                            ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    shape = CircleShape,
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudUpload,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (pushCount > 0) "Review Push ($pushCount)" else "Up to Date",
-                                        color = if (pushEnabled) palette.primary else palette.muted,
+                                        text = if (pushCount > 0) "Push ($pushCount)" else "Up to Date",
                                         maxLines = 1,
                                         softWrap = false,
                                         overflow = TextOverflow.Ellipsis,
@@ -262,12 +325,12 @@ fun GameDetailScreen(
                             Text(
                                 text =
                                     if (state.autoSnapshotEnabled) {
-                                        "Automatic zip snapshot saved before any overwrite"
+                                        "Auto-zip snapshot saved before any overwrite"
                                     } else {
                                         "Auto-snapshot disabled in Settings"
                                     },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (state.autoSnapshotEnabled) palette.success else palette.warning,
+                                color = if (state.autoSnapshotEnabled) semantic.success else semantic.warning,
                                 textAlign = TextAlign.Center,
                             )
                         }
@@ -275,7 +338,7 @@ fun GameDetailScreen(
                 }
 
                 else -> {
-                    Unit
+                    Spacer(modifier = Modifier.navigationBarsPadding())
                 }
             }
         },
@@ -284,130 +347,85 @@ fun GameDetailScreen(
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .padding(innerPadding)
-                    .background(palette.bg),
+                    .padding(bottom = innerPadding.calculateBottomPadding())
+                    .background(colors.surface),
         ) {
-            // Header matching Paper Artboards 03 & 04
-            Column(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(
-                        modifier = Modifier.clickable(onClick = onBack).padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                            contentDescription = "Back",
-                            tint = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Text(
-                            text = "Library",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                    }
-                    Text(
-                        text = "APP ${state.appId}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.muted,
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    GameThumbnail(
+            // Collapsing Hero Banner (Artboard 03) vs Compact Header (Artboard 04)
+            AnimatedContent(
+                targetState = useExpandedHero,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "detailHeaderMode",
+            ) { expanded ->
+                if (expanded) {
+                    ExpandedHeroHeader(
                         appId = state.appId,
-                        name = details?.name ?: "App ${state.appId}",
-                        headerImageUrl =
-                            details?.headerImageUrl
-                                ?: "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${state.appId}/header.jpg",
-                        width = 72.dp,
-                        height = 48.dp,
+                        title = displayTitle,
+                        developer = displayDeveloper,
+                        buildId = displayBuildId,
+                        playtimeStr = playtimeStr,
+                        hasCloud = hasCloud,
+                        heroBannerUrl = heroBannerUrl,
+                        headerImageUrl = headerImageUrl,
+                        isRefreshing = state.isRefreshingDetails,
+                        onBack = onBack,
+                        onRefresh = onForceRefresh,
                     )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text(
-                            text = details?.name ?: "App ${state.appId}",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val subtitle =
-                            if (activeTab == 1) {
-                                val totalBytes = state.cloudEntries.sumOf { it.cloudFile?.sizeBytes ?: 0L }
-                                "${state.cloudEntries.size} files · ${Formatters.formatBytes(totalBytes)}"
-                            } else {
-                                buildList {
-                                    details?.developer?.takeIf { it.isNotBlank() }?.let(::add)
-                                    details?.latestBuildId?.takeIf { it > 0L }?.let { add("Build $it") }
-                                    if (details?.hasCloudSaves == true) add("Cloud")
-                                }.joinToString(" · ").ifBlank { "Steam Depot Metadata" }
-                            }
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                } else {
+                    val compactSubtitle =
+                        if (activeTab == 1) {
+                            val totalBytes = state.cloudEntries.sumOf { it.cloudFile?.sizeBytes ?: 0L }
+                            "APP ${state.appId} · ${state.cloudEntries.size} files · ${Formatters.formatBytes(totalBytes)}"
+                        } else {
+                            "APP ${state.appId} · ${state.snapshots.size} backup(s)"
+                        }
+                    CompactDetailHeader(
+                        appId = state.appId,
+                        title = displayTitle,
+                        subtitle = compactSubtitle,
+                        headerImageUrl = headerImageUrl,
+                        isRefreshing = state.isRefreshingDetails || state.isLoadingCloud,
+                        onBack = onBack,
+                        onRefresh = if (activeTab == 1) onRefreshCloud else onForceRefresh,
+                    )
                 }
-
-                SegmentedTabs(
-                    options = listOf("Depots", "Cloud Saves", "Backups (${state.snapshots.size})"),
-                    selectedIndex = activeTab,
-                    onSelect = { activeTab = it },
-                )
             }
 
-            HorizontalDivider(color = palette.border)
+            // Expressive pill tabs matching Paper Artboards 03 & 04
+            ExpressiveSegmentedPills(
+                items =
+                    listOf(
+                        SegmentedTabItem("Depots"),
+                        SegmentedTabItem("Cloud Saves"),
+                        SegmentedTabItem("Backups (${state.snapshots.size})"),
+                    ),
+                selectedIndex = activeTab,
+                onSelect = { activeTab = it },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            )
 
             if (state.cloudOperationLabel != null) {
                 Column(
-                    modifier = Modifier.fillMaxWidth().background(palette.secondarySoft).padding(horizontal = 20.dp, vertical = 10.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 8.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.primaryContainer)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = state.cloudOperationLabel,
                         style = MaterialTheme.typography.labelMedium,
-                        color = palette.secondary,
+                        color = colors.onPrimaryContainer,
                     )
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.secondary)
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                        color = colors.primary,
+                        trackColor = colors.surface.copy(alpha = 0.5f),
+                    )
                 }
-            }
-
-            if (state.statusMessage != null) {
-                BannerBox(
-                    text = state.statusMessage,
-                    textColor = palette.success,
-                    bgColor = palette.successSoft,
-                    onDismiss = onDismissMessage,
-                )
-            }
-
-            if (state.errorMessage != null) {
-                BannerBox(
-                    text = state.errorMessage,
-                    textColor = palette.danger,
-                    bgColor = palette.dangerSoft,
-                    onDismiss = onDismissMessage,
-                )
             }
 
             when (activeTab) {
@@ -415,10 +433,13 @@ fun GameDetailScreen(
                     DepotsTabContent(
                         state = state,
                         availablePlatforms = availablePlatforms,
+                        scrollState = depotsScrollState,
                         onSelectOs = onSelectOs,
-                        onSelectBranch = onSelectBranch,
+                        onOpenBranchSheet = { showBranchSheet = true },
                         onBranchPasswordChange = onBranchPasswordChange,
                         onToggleDepot = onToggleDepot,
+                        onSelectAllDepots = onSelectAllDepots,
+                        onClearDepots = onClearDepots,
                         onTogglePinManifest = onTogglePinManifest,
                         onSetPinnedManifest = onSetPinnedManifest,
                         onToggleVerify = onToggleVerify,
@@ -451,6 +472,18 @@ fun GameDetailScreen(
                 }
             }
         }
+    }
+
+    if (showBranchSheet) {
+        BranchPickerSheet(
+            branches = details?.branches.orEmpty(),
+            selectedBranch = state.selectedBranch,
+            onSelect = { branch ->
+                onSelectBranch(branch)
+                showBranchSheet = false
+            },
+            onDismiss = { showBranchSheet = false },
+        )
     }
 
     val pendingPush = state.pendingPushCandidates
@@ -489,7 +522,7 @@ fun GameDetailScreen(
     }
 
     if (showInstallDirPicker) {
-        DirectoryPickerDialog(
+        DirectoryPickerSheet(
             title = "Destination Folder",
             currentPath = state.installDirectory,
             defaultPath = state.defaultInstallDirectory,
@@ -503,34 +536,274 @@ fun GameDetailScreen(
     }
 }
 
-private fun formatOsDisplayName(osKey: String): String =
-    when (osKey.lowercase()) {
-        "windows" -> "Windows"
-        "linux" -> "Linux"
-        "macos" -> "macOS"
-        else -> osKey.replaceFirstChar(Char::uppercase)
+@Composable
+private fun ExpandedHeroHeader(
+    appId: Int,
+    title: String,
+    developer: String,
+    buildId: Long,
+    playtimeStr: String,
+    hasCloud: Boolean,
+    heroBannerUrl: String,
+    headerImageUrl: String,
+    isRefreshing: Boolean,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    Box(
+        modifier = Modifier.fillMaxWidth().height(228.dp),
+    ) {
+        GameCoverArtwork(
+            appId = appId,
+            name = title,
+            primaryUrl = heroBannerUrl,
+            fallbackUrl = headerImageUrl,
+            showMonogramOnFallback = false,
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        // Smooth vertical scrim for status bar + top actions + bottom display title
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color(0xFF0A111A).copy(alpha = 0.56f),
+                            0.4f to Color(0xFF0A111A).copy(alpha = 0.18f),
+                            0.72f to Color(0xFF0D1724).copy(alpha = 0.72f),
+                            1.0f to Color(0xFF0D1724).copy(alpha = 0.94f),
+                        ),
+                    ),
+        )
+
+        Column(
+            modifier = Modifier.fillMaxSize().statusBarsPadding(),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Box(
+                    modifier =
+                        Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF101B29).copy(alpha = 0.52f))
+                            .clickable(onClick = onBack),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Back",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .clip(CircleShape)
+                                .background(Color(0xFF101B29).copy(alpha = 0.52f))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = "APP $appId",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.92f),
+                        )
+                    }
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF101B29).copy(alpha = 0.52f))
+                                .clickable(enabled = !isRefreshing, onClick = onRefresh),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh metadata",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = Color.White,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val meta =
+                        buildList {
+                            if (developer.isNotBlank()) add(developer)
+                            if (buildId > 0L) add("Build $buildId")
+                            if (playtimeStr.isNotBlank()) add(playtimeStr)
+                        }.joinToString(" · ").ifBlank { "Steam Depot Metadata" }
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFE8F0F8).copy(alpha = 0.86f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (hasCloud) {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF7CC4FF).copy(alpha = 0.24f))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = "CLOUD",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                color = Color(0xFFC2E5FF),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+@Composable
+private fun CompactDetailHeader(
+    appId: Int,
+    title: String,
+    subtitle: String,
+    headerImageUrl: String,
+    isRefreshing: Boolean,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceContainer)
+                    .clickable(onClick = onBack),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = "Back",
+                tint = colors.onSurface,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        GameCoverArtwork(
+            appId = appId,
+            name = title,
+            primaryUrl = headerImageUrl,
+            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)),
+            monogramFontSizeSp = 10,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                color = colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box(
+            modifier =
+                Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceContainer)
+                    .clickable(enabled = !isRefreshing, onClick = onRefresh),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isRefreshing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "Refresh",
+                    tint = colors.onSurface,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
 
 @Composable
 private fun DepotsTabContent(
     state: GameDetailUiState,
     availablePlatforms: List<String>,
+    scrollState: androidx.compose.foundation.ScrollState,
     onSelectOs: (String) -> Unit,
-    onSelectBranch: (String) -> Unit,
+    onOpenBranchSheet: () -> Unit,
     onBranchPasswordChange: (String) -> Unit,
     onToggleDepot: (Int) -> Unit,
+    onSelectAllDepots: () -> Unit,
+    onClearDepots: () -> Unit,
     onTogglePinManifest: () -> Unit,
     onSetPinnedManifest: (Int, String) -> Unit,
     onToggleVerify: (Boolean) -> Unit,
     onChangeInstallDirectory: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
-    var branchMenuExpanded by rememberSaveable { mutableStateOf(false) }
-
-    if (state.isLoadingDetails) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = palette.primary)
-        }
+    val colors = MaterialTheme.colorScheme
+    if (state.isLoadingDetails && state.details == null) {
+        DetailSectionSkeleton()
         return
     }
 
@@ -548,186 +821,186 @@ private fun DepotsTabContent(
         modifier =
             Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+                .verticalScroll(scrollState)
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel("Target Platform")
-            when {
-                availablePlatforms.isEmpty() && details != null -> {
-                    BorderedContainer(backgroundColor = palette.surface) {
-                        Text(
-                            text = "No downloadable Windows, Linux, or macOS depots are listed for this AppID.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.muted,
-                            modifier = Modifier.padding(14.dp),
-                        )
-                    }
-                }
+        // Grouped Platform + Branch M3 Expressive card (Artboard 03)
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            ExpressiveSurfaceCard(shape = groupedCardShape(0, 2)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    SectionLabel("Target Platform")
+                    when {
+                        availablePlatforms.isEmpty() && details != null -> {
+                            Text(
+                                text = "No downloadable Windows, Linux, or macOS depots are listed for this AppID.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
 
-                availablePlatforms.size == 1 -> {
-                    val onlyPlatform = availablePlatforms.first()
-                    Row(
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(palette.surface)
-                                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = formatOsDisplayName(onlyPlatform),
-                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp),
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                        StatusPill(
-                            text = "ONLY AVAILABLE",
-                            textColor = palette.secondary,
-                            backgroundColor = palette.secondarySoft,
-                        )
-                    }
-                }
-
-                else -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        availablePlatforms.forEach { key ->
-                            val selected = state.selectedOs == key
-                            Box(
-                                modifier =
-                                    Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (selected) palette.primary else palette.surface)
-                                        .border(
-                                            width = 1.dp,
-                                            color = if (selected) palette.primary else palette.border,
-                                            shape = RoundedCornerShape(8.dp),
-                                        ).clickable { onSelectOs(key) }
-                                        .padding(vertical = 10.dp),
-                                contentAlignment = Alignment.Center,
+                        availablePlatforms.size == 1 -> {
+                            val onlyPlatform = availablePlatforms.first()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = formatOsDisplayName(key),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (selected) palette.onPrimary else MaterialTheme.colorScheme.onBackground,
-                                    maxLines = 1,
-                                    softWrap = false,
+                                    text = formatOsDisplayName(onlyPlatform),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.onSurface,
                                 )
+                                StatusPill(
+                                    text = "ONLY AVAILABLE",
+                                    textColor = colors.onPrimaryContainer,
+                                    backgroundColor = colors.primaryContainer,
+                                )
+                            }
+                        }
+
+                        else -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                availablePlatforms.forEach { key ->
+                                    val selected = state.selectedOs == key
+                                    Box(
+                                        modifier =
+                                            Modifier
+                                                .weight(1f)
+                                                .height(38.dp)
+                                                .clip(CircleShape)
+                                                .background(if (selected) colors.primary else colors.surfaceContainer)
+                                                .clickable { onSelectOs(key) },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = formatOsDisplayName(key),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (selected) colors.onPrimary else colors.onSurface,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel("Branch & Build")
-            Box {
-                Row(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.surface)
-                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                            .clickable(enabled = branches.isNotEmpty()) { branchMenuExpanded = true }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+            ExpressiveSurfaceCard(
+                shape = groupedCardShape(1, 2),
+                onClick = if (branches.isNotEmpty()) onOpenBranchSheet else null,
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text =
-                                if (state.selectedBranch == "public") {
-                                    "public (default)"
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f).padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text =
+                                    if (state.selectedBranch == "public") {
+                                        "public (default)"
+                                    } else {
+                                        state.selectedBranch
+                                    },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.onSurface,
+                            )
+                            val meta =
+                                if (activeBranchInfo != null) {
+                                    "Build ${activeBranchInfo.buildId} · Updated ${Formatters.formatTimestamp(
+                                        activeBranchInfo.timeUpdatedEpochSec * 1000L,
+                                    )}"
                                 } else {
-                                    state.selectedBranch
-                                },
-                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp),
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                        val meta =
-                            if (activeBranchInfo != null) {
-                                "Build ${activeBranchInfo.buildId} · Updated ${Formatters.formatTimestamp(
-                                    activeBranchInfo.timeUpdatedEpochSec * 1000L,
-                                )}"
-                            } else {
-                                "Default Steam branch"
-                            }
-                        Text(
-                            text = meta,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.muted,
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = null,
-                        tint = palette.muted,
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = branchMenuExpanded,
-                    onDismissRequest = { branchMenuExpanded = false },
-                ) {
-                    branches.forEach { branch ->
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(branch.name, fontWeight = FontWeight.SemiBold)
-                                    Text(
-                                        text = "Build ${branch.buildId}${if (branch.passwordRequired) " · Password" else ""}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.muted,
-                                    )
+                                    "Default Steam branch"
                                 }
-                            },
-                            onClick = {
-                                onSelectBranch(branch.name)
-                                branchMenuExpanded = false
-                            },
+                            Text(
+                                text = meta,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (branches.isNotEmpty()) {
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .clip(CircleShape)
+                                        .background(colors.surfaceContainer)
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = "Branch",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                                    color = colors.primary,
+                                )
+                            }
+                        }
+                    }
+
+                    if (activeBranchInfo?.passwordRequired == true) {
+                        OutlinedTextField(
+                            value = state.branchPassword,
+                            onValueChange = onBranchPasswordChange,
+                            label = { Text("Beta Branch Password") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
                         )
                     }
                 }
-            }
-
-            if (activeBranchInfo?.passwordRequired == true) {
-                OutlinedTextField(
-                    value = state.branchPassword,
-                    onValueChange = onBranchPasswordChange,
-                    label = { Text("Beta Branch Password") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                )
             }
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Depots section
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                SectionLabel("Depots (${state.selectedDepotIds.size} selected)")
-                Text(
-                    text = if (state.showPinManifestInputs) "HIDE PINNING" else "PIN MANIFEST",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.secondary,
-                    modifier = Modifier.clickable(onClick = onTogglePinManifest),
-                )
+                SectionLabel("Depots · ${state.selectedDepotIds.size} selected")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (matchingDepots.size > 1) {
+                        val allSelected = matchingDepots.all { it.depotId in state.selectedDepotIds }
+                        Text(
+                            text = if (allSelected) "Clear" else "Select All",
+                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                            color = colors.onSurfaceVariant,
+                            modifier = Modifier.clickable { if (allSelected) onClearDepots() else onSelectAllDepots() },
+                        )
+                    }
+                    Text(
+                        text = if (state.showPinManifestInputs) "Hide Pin" else "Pin Manifest",
+                        style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                        color = colors.primary,
+                        modifier = Modifier.clickable(onClick = onTogglePinManifest),
+                    )
+                }
             }
 
             if (matchingDepots.isEmpty()) {
-                BorderedContainer(backgroundColor = palette.surface) {
+                ExpressiveSurfaceCard(shape = RoundedCornerShape(20.dp)) {
                     Text(
                         text =
                             if (details == null) {
@@ -737,43 +1010,44 @@ private fun DepotsTabContent(
                                 "No depots available for ${formatOsDisplayName(state.selectedOs)}."
                             },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = palette.muted,
-                        modifier = Modifier.padding(14.dp),
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
                     )
                 }
             } else {
-                BorderedContainer {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        matchingDepots.forEachIndexed { index, depot ->
-                            val checked = depot.depotId in state.selectedDepotIds
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    matchingDepots.forEachIndexed { index, depot ->
+                        val checked = depot.depotId in state.selectedDepotIds
+                        ExpressiveSurfaceCard(
+                            shape = groupedCardShape(index, matchingDepots.size),
+                            onClick = { onToggleDepot(depot.depotId) },
+                        ) {
                             Column(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clickable { onToggleDepot(depot.depotId) }
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     Column(
-                                        modifier = Modifier.weight(1f).padding(end = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
                                     ) {
                                         Text(
-                                            text = "Depot ${depot.depotId}",
-                                            style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
-                                            color = MaterialTheme.colorScheme.onBackground,
+                                            text = depot.name.ifBlank { "Depot ${depot.depotId}" },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = colors.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                         val sizeStr =
                                             if (depot.maxSizeBytes > 0L) " · ${Formatters.formatBytes(depot.maxSizeBytes)}" else ""
                                         Text(
-                                            text = "${depot.name}$sizeStr",
-                                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
-                                            color = palette.muted,
+                                            text = "Depot ${depot.depotId}$sizeStr",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -781,13 +1055,15 @@ private fun DepotsTabContent(
                                     Box(
                                         modifier =
                                             Modifier
-                                                .size(22.dp)
-                                                .clip(RoundedCornerShape(5.dp))
-                                                .background(if (checked) palette.primary else palette.surface)
-                                                .border(
-                                                    width = 1.dp,
-                                                    color = if (checked) palette.primary else palette.border,
-                                                    shape = RoundedCornerShape(5.dp),
+                                                .size(24.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (checked) colors.primary else colors.surfaceContainer)
+                                                .then(
+                                                    if (!checked) {
+                                                        Modifier.border(1.dp, colors.outlineVariant, RoundedCornerShape(8.dp))
+                                                    } else {
+                                                        Modifier
+                                                    },
                                                 ),
                                         contentAlignment = Alignment.Center,
                                     ) {
@@ -795,8 +1071,8 @@ private fun DepotsTabContent(
                                             Icon(
                                                 imageVector = Icons.Rounded.Check,
                                                 contentDescription = null,
-                                                tint = palette.onPrimary,
-                                                modifier = Modifier.size(14.dp),
+                                                tint = colors.onPrimary,
+                                                modifier = Modifier.size(15.dp),
                                             )
                                         }
                                     }
@@ -815,12 +1091,9 @@ private fun DepotsTabContent(
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         textStyle = MaterialTheme.typography.labelSmall,
                                         modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(8.dp),
+                                        shape = RoundedCornerShape(12.dp),
                                     )
                                 }
-                            }
-                            if (index < matchingDepots.lastIndex) {
-                                HorizontalDivider(color = palette.border)
                             }
                         }
                     }
@@ -828,70 +1101,159 @@ private fun DepotsTabContent(
             }
         }
 
-        Row(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                    .clickable(onClick = onChangeInstallDirectory)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    text = "Destination Folder",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-                Text(
-                    text = state.installDirectory,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = palette.muted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Box(
-                modifier =
-                    Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(palette.bg)
-                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+        // Destination Folder + Checksum verification grouped card
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            ExpressiveSurfaceCard(
+                shape = groupedCardShape(0, 2),
+                onClick = onChangeInstallDirectory,
             ) {
-                Text(
-                    text = "Change",
-                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Destination Folder",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.onSurface,
+                        )
+                        Text(
+                            text = state.installDirectory,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier =
+                            Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceContainer)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "Change",
+                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                            color = colors.onSurface,
+                        )
+                    }
+                }
             }
-        }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                Text(
-                    text = "Verify file checksums",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-                Text(
-                    text = "Re-check existing files against depot manifest before finalizing.",
-                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
-                    color = palette.muted,
-                )
+            ExpressiveSurfaceCard(shape = groupedCardShape(1, 2)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Verify file checksums",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.onSurface,
+                        )
+                        Text(
+                            text = "Validate files against Steam depot manifest.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = state.verifyChecksums, onCheckedChange = onToggleVerify)
+                }
             }
-            Switch(checked = state.verifyChecksums, onCheckedChange = onToggleVerify)
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BranchPickerSheet(
+    branches: List<BranchInfo>,
+    selectedBranch: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface,
+    ) {
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "Select Steam Branch",
+                style = MaterialTheme.typography.titleLarge,
+                color = colors.onSurface,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                branches.forEachIndexed { idx, branch ->
+                    val selected = branch.name == selectedBranch
+                    ExpressiveSurfaceCard(
+                        shape = groupedCardShape(idx, branches.size),
+                        containerColor = if (selected) colors.primaryContainer.copy(alpha = 0.55f) else expressiveCardColor(),
+                        onClick = { onSelect(branch.name) },
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = { onSelect(branch.name) },
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = if (branch.name == "public") "public (default)" else branch.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.onSurface,
+                                    )
+                                    if (branch.passwordRequired) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Lock,
+                                            contentDescription = "Password protected",
+                                            tint = colors.onSurfaceVariant,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text =
+                                        "Build ${branch.buildId} · Updated ${Formatters.formatTimestamp(
+                                            branch.timeUpdatedEpochSec * 1000L,
+                                        )}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CloudSavesTabContent(
     state: GameDetailUiState,
@@ -901,8 +1263,18 @@ private fun CloudSavesTabContent(
     onRequestDeleteAllLocal: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
     val localCount = state.cloudEntries.count { it.localSizeBytes != null }
+    val syncedCount = state.cloudEntries.count { it.syncState == SaveSyncState.SYNCED }
+    val modifiedCount =
+        state.cloudEntries.count {
+            it.syncState == SaveSyncState.LOCAL_NEWER || it.syncState == SaveSyncState.LOCAL_ONLY
+        }
+    val cloudNewCount =
+        state.cloudEntries.count {
+            it.syncState == SaveSyncState.CLOUD_ONLY || it.syncState == SaveSyncState.CLOUD_NEWER
+        }
     val cloudPrefix =
         state.cloudEntries
             .firstOrNull { it.pathPrefix.isNotBlank() }
@@ -910,99 +1282,111 @@ private fun CloudSavesTabContent(
             ?.trimEnd('/')
             .orEmpty()
 
-    Column(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+    PullToRefreshBox(
+        isRefreshing = state.isLoadingCloud,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Row(
+        Column(
             modifier =
                 Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Mapped Local Save Folder",
-                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-                Text(
-                    text = state.mappedSaveFolderLabel.ifBlank { "Default SteamDepot saves folder" },
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = palette.muted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            // Sync Summary Strip matching Paper Artboard 04
+            ExpressiveSurfaceCard(shape = RoundedCornerShape(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SummaryDotItem(count = syncedCount, label = "Synced", color = semantic.success)
+                        SummaryDotItem(count = modifiedCount, label = "Mod", color = semantic.warning)
+                        SummaryDotItem(count = cloudNewCount, label = "New", color = colors.primary)
+                    }
+                    StatusPill(
+                        text = if (state.autoSnapshotEnabled) "BACKUP ON" else "BACKUP OFF",
+                        textColor = if (state.autoSnapshotEnabled) semantic.success else semantic.warning,
+                        backgroundColor = if (state.autoSnapshotEnabled) semantic.successSoft else semantic.warningSoft,
+                    )
+                }
             }
-            Box(
-                modifier =
-                    Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(palette.bg)
-                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                        .clickable(onClick = onPickFolder)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Text(
-                    text = "Change",
-                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-            }
-        }
 
-        if (state.mappedSaveFolderLabel.startsWith("SAF:")) {
-            TextButton(onClick = onResetFolder) {
-                Text("Reset to default /SteamDepot/saves/${state.appId}")
+            // Mapped Local Save Folder card
+            ExpressiveSurfaceCard(shape = RoundedCornerShape(20.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Mapped Local Save Folder",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.onSurface,
+                            )
+                            Text(
+                                text = state.mappedSaveFolderLabel.ifBlank { "Default SteamDepot saves folder" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            modifier =
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceContainer)
+                                    .clickable(onClick = onPickFolder)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "Change",
+                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                                color = colors.onSurface,
+                            )
+                        }
+                    }
+                    if (state.mappedSaveFolderLabel.startsWith("SAF:")) {
+                        TextButton(
+                            onClick = onResetFolder,
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        ) {
+                            Text("Reset to default /SteamDepot/saves/${state.appId}", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
-        }
 
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 SectionLabel(
-                    text = "Steam Cloud Files",
+                    text = cloudPrefix.ifBlank { "Steam Cloud Files" },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                 )
-                StatusPill(
-                    text = if (state.autoSnapshotEnabled) "AUTO-BACKUP ON" else "BACKUP OFF",
-                    textColor = if (state.autoSnapshotEnabled) palette.success else palette.warning,
-                    backgroundColor = if (state.autoSnapshotEnabled) palette.successSoft else palette.warningSoft,
-                )
-            }
-            if (cloudPrefix.isNotBlank()) {
-                Text(
-                    text = "Cloud path: $cloudPrefix",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
-                    color = palette.muted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (localCount > 0) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
+                if (localCount > 0) {
                     Row(
                         modifier =
                             Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(palette.dangerSoft)
+                                .clip(CircleShape)
+                                .background(semantic.dangerSoft)
                                 .clickable(enabled = state.cloudOperationLabel == null, onClick = onRequestDeleteAllLocal)
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1011,58 +1395,52 @@ private fun CloudSavesTabContent(
                         Icon(
                             imageVector = Icons.Rounded.DeleteOutline,
                             contentDescription = "Delete all local saves",
-                            tint = palette.danger,
-                            modifier = Modifier.size(14.dp),
+                            tint = semantic.danger,
+                            modifier = Modifier.size(13.dp),
                         )
                         Text(
                             text = "Clear Local ($localCount)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.danger,
+                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp),
+                            color = semantic.danger,
                         )
                     }
                 }
             }
-        }
 
-        if (state.isLoadingCloud) {
-            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = palette.primary)
-            }
-        } else if (state.cloudEntries.isEmpty()) {
-            BorderedContainer(backgroundColor = palette.surface) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "No cloud or local save files found yet.",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    Text(
-                        text =
-                            "Sign into Steam to enumerate Steam Cloud saves for AppID ${state.appId}, " +
-                                "or map a local save directory above.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.muted,
-                    )
-                    TextButton(onClick = onRefresh) {
-                        Text("Refresh Cloud Saves")
+            if (state.isLoadingCloud && state.cloudEntries.isEmpty()) {
+                DetailSectionSkeleton()
+            } else if (state.cloudEntries.isEmpty()) {
+                ExpressiveSurfaceCard(shape = RoundedCornerShape(20.dp)) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "No cloud or local save files found yet.",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.onSurface,
+                        )
+                        Text(
+                            text =
+                                "Sign into Steam to enumerate Steam Cloud saves for AppID ${state.appId}, " +
+                                    "or map a local save directory above.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurfaceVariant,
+                        )
+                        FilledTonalButton(onClick = onRefresh, shape = CircleShape) {
+                            Text("Refresh Cloud Saves")
+                        }
                     }
                 }
-            }
-        } else {
-            BorderedContainer {
-                Column(modifier = Modifier.fillMaxWidth()) {
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     state.cloudEntries.forEachIndexed { index, entry ->
                         CloudFileRow(
                             entry = entry,
+                            shape = groupedCardShape(index, state.cloudEntries.size),
                             deleteEnabled = state.cloudOperationLabel == null,
                             onDeleteLocal = { onRequestDeleteEntry(entry) },
                         )
-                        if (index < state.cloudEntries.lastIndex) {
-                            HorizontalDivider(color = palette.border)
-                        }
                     }
                 }
             }
@@ -1071,19 +1449,40 @@ private fun CloudSavesTabContent(
 }
 
 @Composable
+private fun SummaryDotItem(
+    count: Int,
+    label: String,
+    color: Color,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(color))
+        Text(
+            text = "$count $label",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+@Composable
 private fun CloudFileRow(
     entry: CloudSyncEntry,
+    shape: RoundedCornerShape,
     deleteEnabled: Boolean,
     onDeleteLocal: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
     val (pillLabel, pillFg, pillBg) =
         when (entry.syncState) {
-            SaveSyncState.SYNCED -> Triple("SYNCED", palette.success, palette.successSoft)
-            SaveSyncState.CLOUD_ONLY -> Triple("CLOUD NEW", palette.secondary, palette.secondarySoft)
-            SaveSyncState.LOCAL_ONLY -> Triple("LOCAL NEW", palette.warning, palette.warningSoft)
-            SaveSyncState.LOCAL_NEWER -> Triple("MODIFIED", palette.warning, palette.warningSoft)
-            SaveSyncState.CLOUD_NEWER -> Triple("OUTDATED", palette.secondary, palette.secondarySoft)
+            SaveSyncState.SYNCED -> Triple("SYNCED", semantic.success, semantic.successSoft)
+            SaveSyncState.CLOUD_ONLY -> Triple("CLOUD", colors.onPrimaryContainer, colors.primaryContainer)
+            SaveSyncState.LOCAL_ONLY -> Triple("LOCAL NEW", semantic.warning, semantic.warningSoft)
+            SaveSyncState.LOCAL_NEWER -> Triple("MODIFIED", semantic.warning, semantic.warningSoft)
+            SaveSyncState.CLOUD_NEWER -> Triple("OUTDATED", colors.onPrimaryContainer, colors.primaryContainer)
         }
 
     val displaySize = entry.cloudFile?.sizeBytes ?: entry.localSizeBytes ?: 0L
@@ -1091,47 +1490,130 @@ private fun CloudFileRow(
     val displaySha = entry.cloudFile?.sha1Hex ?: entry.localSha1Hex.orEmpty()
     val hasLocalFile = entry.localSizeBytes != null
 
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
-                text = entry.relativePath,
-                style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
-                color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "${Formatters.formatBytes(
-                    displaySize,
-                )} · ${Formatters.formatTimestamp(displayTime)} · sha1:${Formatters.shortSha(displaySha)}",
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        StatusPill(
-            text = pillLabel,
-            textColor = pillFg,
-            backgroundColor = pillBg,
-            minWidth = 80.dp,
-        )
-        if (hasLocalFile) {
-            IconButton(
-                onClick = onDeleteLocal,
-                enabled = deleteEnabled,
-                modifier = Modifier.size(32.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "Delete local ${entry.relativePath}",
-                    tint = palette.muted,
-                    modifier = Modifier.size(18.dp),
+    ExpressiveSurfaceCard(shape = shape) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = entry.relativePath,
+                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                    color = colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                Text(
+                    text =
+                        "${Formatters.formatBytes(displaySize)} · ${Formatters.formatTimestamp(displayTime)} · " +
+                            Formatters.shortSha(displaySha).take(4),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            StatusPill(
+                text = pillLabel,
+                textColor = pillFg,
+                backgroundColor = pillBg,
+                minWidth = 76.dp,
+            )
+            // Fixed-width trailing lane so status pills align vertically across all rows (Artboard 04)
+            Box(
+                modifier = Modifier.size(30.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (hasLocalFile) {
+                    IconButton(
+                        onClick = onDeleteLocal,
+                        enabled = deleteEnabled,
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete local ${entry.relativePath}",
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SnapshotsTabContent(
+    snapshots: List<SaveSnapshot>,
+    onRestore: (SaveSnapshot) -> Unit,
+    onDelete: (SaveSnapshot) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier =
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        SectionLabel("Local Zip Snapshots · ${snapshots.size}", modifier = Modifier.padding(horizontal = 4.dp))
+        if (snapshots.isEmpty()) {
+            ExpressiveSurfaceCard(shape = RoundedCornerShape(20.dp)) {
+                Text(
+                    text =
+                        "No snapshots recorded for this game yet. Steam Depot automatically saves a " +
+                            "timestamped zip snapshot before overwriting local saves during a cloud pull or push.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                snapshots.forEachIndexed { index, snapshot ->
+                    ExpressiveSurfaceCard(shape = groupedCardShape(index, snapshots.size)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = snapshot.id,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                                    color = colors.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text =
+                                        "${snapshot.fileCount} files · ${Formatters.formatBytes(snapshot.sizeBytes)} · " +
+                                            Formatters.formatTimestamp(snapshot.createdAtMs),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(onClick = { onRestore(snapshot) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Restore,
+                                    contentDescription = "Restore snapshot",
+                                    tint = colors.primary,
+                                )
+                            }
+                            IconButton(onClick = { onDelete(snapshot) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Delete snapshot",
+                                    tint = colors.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1144,7 +1626,8 @@ private fun DeleteLocalSavesDialog(
     onConfirm: (backupFirst: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
     var backupBeforeDelete by rememberSaveable(entries.size, defaultBackupEnabled) {
         mutableStateOf(defaultBackupEnabled)
     }
@@ -1169,13 +1652,13 @@ private fun DeleteLocalSavesDialog(
                     Text(
                         text = single.relativePath,
                         style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onBackground,
+                        color = colors.onSurface,
                     )
                 }
                 Text(
                     text = "Only local file(s) on this device will be removed. Your Steam Cloud saves will not be affected.",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = palette.muted,
+                    color = colors.onSurfaceVariant,
                 )
                 if (localOnlyCount > 0) {
                     Text(
@@ -1185,16 +1668,16 @@ private fun DeleteLocalSavesDialog(
                             } else {
                                 "Warning: $localOnlyCount of these file(s) exist only locally and are not in Steam Cloud."
                             },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.warning,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.warning,
                     )
                 }
                 Row(
                     modifier =
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(palette.surface)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceContainer)
                             .clickable { backupBeforeDelete = !backupBeforeDelete }
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1206,7 +1689,7 @@ private fun DeleteLocalSavesDialog(
                     Text(
                         text = "Save a zip backup before deleting",
                         style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onBackground,
+                        color = colors.onSurface,
                         modifier = Modifier.padding(start = 4.dp),
                     )
                 }
@@ -1215,11 +1698,8 @@ private fun DeleteLocalSavesDialog(
         confirmButton = {
             Button(
                 onClick = { onConfirm(backupBeforeDelete) },
-                colors =
-                    ButtonDefaults.buttonColors(
-                        containerColor = palette.danger,
-                        contentColor = androidx.compose.ui.graphics.Color.White,
-                    ),
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = semantic.danger, contentColor = Color.White),
             ) {
                 Text("Delete Local")
             }
@@ -1233,90 +1713,14 @@ private fun DeleteLocalSavesDialog(
 }
 
 @Composable
-private fun SnapshotsTabContent(
-    snapshots: List<SaveSnapshot>,
-    onRestore: (SaveSnapshot) -> Unit,
-    onDelete: (SaveSnapshot) -> Unit,
-) {
-    val palette = LocalMaritimePalette.current
-    Column(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        SectionLabel("Local Zip Snapshots (${snapshots.size})")
-        if (snapshots.isEmpty()) {
-            BorderedContainer(backgroundColor = palette.surface) {
-                Text(
-                    text =
-                        "No snapshots recorded for this game yet. Steam Depot automatically saves a " +
-                            "timestamped zip snapshot before overwriting local saves during a cloud pull or push.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.muted,
-                    modifier = Modifier.padding(16.dp),
-                )
-            }
-        } else {
-            BorderedContainer {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    snapshots.forEachIndexed { index, snapshot ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = snapshot.id,
-                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
-                                    color = MaterialTheme.colorScheme.onBackground,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${snapshot.fileCount} files · ${Formatters.formatBytes(
-                                        snapshot.sizeBytes,
-                                    )} · ${Formatters.formatTimestamp(snapshot.createdAtMs)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.muted,
-                                )
-                            }
-                            IconButton(onClick = { onRestore(snapshot) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Restore,
-                                    contentDescription = "Restore snapshot",
-                                    tint = palette.primary,
-                                )
-                            }
-                            IconButton(onClick = { onDelete(snapshot) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "Delete snapshot",
-                                    tint = palette.muted,
-                                )
-                            }
-                        }
-                        if (index < snapshots.lastIndex) {
-                            HorizontalDivider(color = palette.border)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun PushConfirmationDialog(
     candidates: List<CloudUploadCandidate>,
     autoSnapshotEnabled: Boolean,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val palette = LocalMaritimePalette.current
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Push ${candidates.size} File(s) to Steam Cloud?") },
@@ -1330,7 +1734,7 @@ private fun PushConfirmationDialog(
                             "Review carefully — uploading will overwrite matching Steam Cloud files:"
                         },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = palette.muted,
+                    color = colors.onSurfaceVariant,
                 )
                 candidates.take(8).forEach { item ->
                     Row(
@@ -1348,7 +1752,7 @@ private fun PushConfirmationDialog(
                         Text(
                             text = if (item.isOverwrite) "OVERWRITE" else "NEW",
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (item.isOverwrite) palette.warning else palette.success,
+                            color = if (item.isOverwrite) semantic.warning else semantic.success,
                         )
                     }
                 }
@@ -1356,7 +1760,7 @@ private fun PushConfirmationDialog(
                     Text(
                         text = "...and ${candidates.size - 8} more file(s)",
                         style = MaterialTheme.typography.labelSmall,
-                        color = palette.muted,
+                        color = colors.onSurfaceVariant,
                     )
                 }
             }
@@ -1364,7 +1768,7 @@ private fun PushConfirmationDialog(
         confirmButton = {
             Button(
                 onClick = onConfirm,
-                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = palette.onPrimary),
+                shape = CircleShape,
             ) {
                 Text("Upload to Steam Cloud")
             }
@@ -1377,34 +1781,10 @@ private fun PushConfirmationDialog(
     )
 }
 
-@Composable
-private fun BannerBox(
-    text: String,
-    textColor: androidx.compose.ui.graphics.Color,
-    bgColor: androidx.compose.ui.graphics.Color,
-    onDismiss: () -> Unit,
-) {
-    Row(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .background(bgColor)
-                .clickable(onClick = onDismiss)
-                .padding(horizontal = 20.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
-            color = textColor,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = "OK",
-            style = MaterialTheme.typography.labelMedium,
-            color = textColor,
-            modifier = Modifier.padding(start = 12.dp),
-        )
+private fun formatOsDisplayName(osKey: String): String =
+    when (osKey.lowercase()) {
+        "windows" -> "Windows"
+        "linux" -> "Linux"
+        "macos" -> "macOS"
+        else -> osKey.replaceFirstChar(Char::uppercase)
     }
-}

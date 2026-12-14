@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
 import android.provider.Settings
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -38,6 +39,44 @@ data class DownloadRegionOption(
     val subtitle: String,
 )
 
+enum class ThemeMode(
+    val storageKey: String,
+    val label: String,
+) {
+    SYSTEM("system", "System"),
+    LIGHT("light", "Light"),
+    DARK("dark", "Dark"),
+    ;
+
+    companion object {
+        fun fromStorageKey(key: String?): ThemeMode = entries.firstOrNull { it.storageKey == key } ?: SYSTEM
+    }
+}
+
+enum class LibraryViewMode(
+    val storageKey: String,
+    val label: String,
+) {
+    GRID("grid", "Poster Grid"),
+    LIST("list", "Compact List"),
+    ;
+
+    companion object {
+        fun fromStorageKey(key: String?): LibraryViewMode = entries.firstOrNull { it.storageKey == key } ?: GRID
+    }
+}
+
+data class StorageVolumeStats(
+    val freeBytes: Long,
+    val totalBytes: Long,
+) {
+    val usedBytes: Long
+        get() = (totalBytes - freeBytes).coerceAtLeast(0L)
+
+    val usedFraction: Float
+        get() = if (totalBytes > 0L) (usedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
 data class StorageSettings(
     val customRootPath: String? = null,
     val maxConcurrentDownloads: Int = 16,
@@ -45,6 +84,10 @@ data class StorageSettings(
     val autoSnapshotBeforeSync: Boolean = true,
     val snapshotRetentionCount: Int = 10,
     val downloadRegionCellId: Int = 0,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val useDynamicColor: Boolean = false,
+    val amoledDark: Boolean = false,
+    val libraryViewMode: LibraryViewMode = LibraryViewMode.GRID,
     val saveBindings: Map<Int, SaveFolderBinding> = emptyMap(),
 )
 
@@ -58,6 +101,10 @@ class StorageManager(
         private val KEY_AUTO_SNAPSHOT = booleanPreferencesKey("auto_snapshot_before_sync")
         private val KEY_SNAPSHOT_RETENTION = intPreferencesKey("snapshot_retention_count")
         private val KEY_DOWNLOAD_REGION_CELL_ID = intPreferencesKey("download_region_cell_id")
+        private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
+        private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("use_dynamic_color")
+        private val KEY_AMOLED_DARK = booleanPreferencesKey("amoled_dark")
+        private val KEY_LIBRARY_VIEW_MODE = stringPreferencesKey("library_view_mode")
         private val KEY_SAVE_BINDINGS = stringPreferencesKey("save_bindings_json")
 
         val DOWNLOAD_REGION_OPTIONS: List<DownloadRegionOption> =
@@ -122,6 +169,10 @@ class StorageManager(
                 autoSnapshotBeforeSync = prefs[KEY_AUTO_SNAPSHOT] ?: true,
                 snapshotRetentionCount = (prefs[KEY_SNAPSHOT_RETENTION] ?: 10).coerceIn(1, 50),
                 downloadRegionCellId = (prefs[KEY_DOWNLOAD_REGION_CELL_ID] ?: 0).coerceAtLeast(0),
+                themeMode = ThemeMode.fromStorageKey(prefs[KEY_THEME_MODE]),
+                useDynamicColor = prefs[KEY_DYNAMIC_COLOR] ?: false,
+                amoledDark = prefs[KEY_AMOLED_DARK] ?: false,
+                libraryViewMode = LibraryViewMode.fromStorageKey(prefs[KEY_LIBRARY_VIEW_MODE]),
                 saveBindings = parsedBindings,
             )
         }
@@ -234,6 +285,15 @@ class StorageManager(
         gameName: String,
         customRootPath: String? = null,
     ): Boolean {
+        val dirNames = scanDownloadedDirNames(customRootPath)
+        return isGameDownloadedInSnapshot(appId, gameName, dirNames)
+    }
+
+    /**
+     * Single-pass scan of candidate `games/` directories to avoid O(N) FUSE stat/readdir syscalls
+     * when hydrating LOCAL badges across hundreds of library titles.
+     */
+    fun scanDownloadedDirNames(customRootPath: String? = null): Set<String> {
         val candidates =
             buildList {
                 add(File(resolveDownloadBaseDir(customRootPath), "games"))
@@ -242,14 +302,59 @@ class StorageManager(
                     add(fallback)
                 }
             }
+        return scanNonEmptyDirNamesIn(candidates)
+    }
+
+    fun isGameDownloadedInSnapshot(
+        appId: Int,
+        gameName: String,
+        downloadedDirNames: Set<String>,
+    ): Boolean {
+        if (downloadedDirNames.isEmpty()) return false
         val sanitized = Formatters.sanitizeDirectoryName(gameName, fallback = "app_$appId")
-        return candidates.any { gamesDir ->
-            val byName = File(gamesDir, sanitized)
-            val byId = File(gamesDir, "app_$appId")
-            listOf(byName, byId).any { dir ->
-                dir.isDirectory && (dir.listFiles()?.any { !it.name.startsWith(".") } == true)
+        return sanitized in downloadedDirNames || "app_$appId" in downloadedDirNames
+    }
+
+    fun readStorageStats(path: String): StorageVolumeStats? =
+        runCatching {
+            var target = File(path)
+            while (!target.exists() && target.parentFile != null) {
+                target = target.parentFile!!
             }
+            val stat = StatFs(target.absolutePath)
+            StorageVolumeStats(
+                freeBytes = stat.availableBytes,
+                totalBytes = stat.totalBytes,
+            )
+        }.getOrNull()
+
+    fun calculateCacheBytes(): Long {
+        val cacheTargets =
+            listOf(
+                File(context.cacheDir, "image_cache"),
+                File(context.cacheDir, "game_details_v1"),
+                File(context.cacheDir, "steam_library_cache_v1.json"),
+            )
+        return cacheTargets.sumOf { directoryOrFileSizeBytes(it) }
+    }
+
+    fun clearMetadataAndImageCache(): Long {
+        val before = calculateCacheBytes()
+        listOf(
+            File(context.cacheDir, "image_cache"),
+            File(context.cacheDir, "game_details_v1"),
+        ).forEach { dir ->
+            runCatching { dir.deleteRecursively() }
         }
+        return before
+    }
+
+    private fun directoryOrFileSizeBytes(target: File): Long {
+        if (!target.exists()) return 0L
+        if (target.isFile) return target.length()
+        return runCatching {
+            target.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }.getOrDefault(0L)
     }
 
     suspend fun saveBindingFor(appId: Int): SaveFolderBinding? = settings.first().saveBindings[appId]
@@ -287,6 +392,30 @@ class StorageManager(
             prefs[KEY_DOWNLOAD_REGION_CELL_ID] = cellId.coerceAtLeast(0)
         }
         resetCdnProbeCache()
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_THEME_MODE] = mode.storageKey
+        }
+    }
+
+    suspend fun setUseDynamicColor(enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_DYNAMIC_COLOR] = enabled
+        }
+    }
+
+    suspend fun setAmoledDark(enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_AMOLED_DARK] = enabled
+        }
+    }
+
+    suspend fun setLibraryViewMode(mode: LibraryViewMode) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_LIBRARY_VIEW_MODE] = mode.storageKey
+        }
     }
 
     suspend fun setSaveBinding(binding: SaveFolderBinding) {
@@ -480,6 +609,24 @@ data class LocalSaveFile(
  * Safely deletes [relativePath] inside [rootDir], blocking path traversal (`..`) and pruning
  * empty parent subdirectories up to (never including) [rootDir].
  */
+internal fun scanNonEmptyDirNamesIn(gamesDirs: List<File>): Set<String> {
+    val result = HashSet<String>()
+    for (gamesDir in gamesDirs) {
+        val children = runCatching { gamesDir.listFiles() }.getOrNull() ?: continue
+        for (child in children) {
+            if (!child.isDirectory || child.name.startsWith(".")) continue
+            val hasVisibleContent =
+                runCatching {
+                    child.listFiles()?.any { !it.name.startsWith(".") } == true
+                }.getOrDefault(false)
+            if (hasVisibleContent) {
+                result += child.name
+            }
+        }
+    }
+    return result
+}
+
 internal fun deleteLocalFileInDirectory(
     rootDir: File,
     relativePath: String,

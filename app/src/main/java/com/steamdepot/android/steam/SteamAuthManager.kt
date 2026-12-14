@@ -53,6 +53,8 @@ sealed class AuthState {
 
     data class WaitingForQrScan(
         val challengeUrl: String,
+        val startedAtMs: Long = System.currentTimeMillis(),
+        val expiresAtMs: Long = startedAtMs + 180_000L,
     ) : AuthState()
 
     data class WaitingForDeviceConfirmation(
@@ -135,6 +137,18 @@ class SteamAuthManager(
         cb.subscribe(LicenseListCallback::class.java) { callback ->
             AppLog.i(TAG, "Received ${callback.licenseList.size} Steam licenses")
             clientManager.updateLicenses(callback.licenseList)
+        }
+    }
+
+    fun prewarmConnection() {
+        if (clientManager.isConnected || clientManager.connectionState.value == ConnectionState.CONNECTING) {
+            return
+        }
+        scope.launch {
+            if (hasInternetConnection() && !clientManager.isConnected) {
+                AppLog.d(TAG, "Pre-warming Steam CM connection for faster sign-in")
+                runCatching { clientManager.connect() }
+            }
         }
     }
 
@@ -325,13 +339,24 @@ class SteamAuthManager(
                     initScope.cancel()
                 }
 
+            val sessionDeadlineMs = System.currentTimeMillis() + OVERALL_POLL_DEADLINE_MS
             qrSession.challengeUrlChanged =
                 IChallengeUrlChanged { session ->
                     if (session != null && _authState.value is AuthState.WaitingForQrScan) {
-                        _authState.value = AuthState.WaitingForQrScan(session.challengeUrl)
+                        _authState.value =
+                            AuthState.WaitingForQrScan(
+                                challengeUrl = session.challengeUrl,
+                                startedAtMs = System.currentTimeMillis(),
+                                expiresAtMs = sessionDeadlineMs,
+                            )
                     }
                 }
-            _authState.value = AuthState.WaitingForQrScan(qrSession.challengeUrl)
+            _authState.value =
+                AuthState.WaitingForQrScan(
+                    challengeUrl = qrSession.challengeUrl,
+                    startedAtMs = System.currentTimeMillis(),
+                    expiresAtMs = sessionDeadlineMs,
+                )
 
             val pollResult = pollUntilComplete(qrSession, delayFirst = false)
             completeLogOn(

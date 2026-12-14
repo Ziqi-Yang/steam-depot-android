@@ -1,18 +1,25 @@
 package com.steamdepot.android.ui.navigation
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Settings
@@ -21,6 +28,9 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,12 +38,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -51,17 +61,21 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import coil3.SingletonImageLoader
 import com.steamdepot.android.AppContainer
 import com.steamdepot.android.steam.AuthState
 import com.steamdepot.android.storage.StorageSettings
+import com.steamdepot.android.storage.StorageVolumeStats
+import com.steamdepot.android.ui.components.MiniActiveTransferBar
 import com.steamdepot.android.ui.detail.GameDetailScreen
 import com.steamdepot.android.ui.detail.GameDetailViewModel
 import com.steamdepot.android.ui.downloads.DownloadsScreen
 import com.steamdepot.android.ui.library.LibraryScreen
 import com.steamdepot.android.ui.settings.SettingsScreen
 import com.steamdepot.android.ui.signin.SignInScreen
-import com.steamdepot.android.ui.theme.LocalMaritimePalette
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private object Routes {
     const val SIGN_IN = "signin"
@@ -73,9 +87,23 @@ private object Routes {
     fun detail(appId: Int): String = "detail/$appId"
 }
 
+private data class TopLevelTab(
+    val route: String,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+)
+
+private val TOP_LEVEL_TABS =
+    listOf(
+        TopLevelTab(Routes.LIBRARY, "Library", Icons.Rounded.GridView, Icons.Outlined.GridView),
+        TopLevelTab(Routes.DOWNLOADS, "Downloads", Icons.Rounded.Download, Icons.Outlined.Download),
+        TopLevelTab(Routes.SETTINGS, "Settings", Icons.Rounded.Settings, Icons.Outlined.Settings),
+    )
+
 @Composable
 fun SteamDepotRoot(container: AppContainer) {
-    val palette = LocalMaritimePalette.current
+    val colors = MaterialTheme.colorScheme
     val navController = rememberNavController()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -86,11 +114,20 @@ fun SteamDepotRoot(container: AppContainer) {
     val isRefreshingLibrary by container.libraryRepository.isRefreshing.collectAsStateWithLifecycle()
     val librarySyncProgress by container.libraryRepository.syncProgress.collectAsStateWithLifecycle()
     val downloadState by container.downloadCoordinator.state.collectAsStateWithLifecycle()
+    val activeSpeedHistory by container.downloadCoordinator.activeSpeedHistory.collectAsStateWithLifecycle()
     val storageSettings by container.storageManager.settings.collectAsStateWithLifecycle(initialValue = StorageSettings())
 
     var hasAllFilesAccess by remember { mutableStateOf(container.storageManager.hasAllFilesAccess()) }
     var resumeTrigger by rememberSaveable { mutableIntStateOf(0) }
-    var startDestination by remember { mutableStateOf<String?>(null) }
+    var cacheBytes by remember { mutableLongStateOf(0L) }
+    var storageStats by remember { mutableStateOf<StorageVolumeStats?>(null) }
+
+    // Synchronous frame-1 start destination — eliminates cold-start blank screen completely
+    val initialDestination =
+        remember {
+            if (container.sessionStore.hasSavedSessionSync()) Routes.LIBRARY else Routes.SIGN_IN
+        }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer =
@@ -105,7 +142,9 @@ fun SteamDepotRoot(container: AppContainer) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    // Hydrate cached library & resume Steam session asynchronously without blocking frame 1
     LaunchedEffect(Unit) {
+        launch { container.libraryRepository.loadCachedLibrary() }
         val hasSession =
             if (container.sessionStore.hasSavedSessionSync()) {
                 true
@@ -114,15 +153,12 @@ fun SteamDepotRoot(container: AppContainer) {
             }
         if (hasSession) {
             container.authManager.resumeSavedSession(silent = true)
+            if (navController.currentBackStackEntry?.destination?.route == Routes.SIGN_IN) {
+                navController.navigate(Routes.LIBRARY) {
+                    popUpTo(Routes.SIGN_IN) { inclusive = true }
+                }
+            }
         }
-        container.libraryRepository.loadCachedLibrary()
-        startDestination = if (hasSession) Routes.LIBRARY else Routes.SIGN_IN
-    }
-
-    val resolvedStartDestination = startDestination
-    if (resolvedStartDestination == null) {
-        Box(modifier = Modifier.fillMaxSize().background(palette.bg))
-        return
     }
 
     LaunchedEffect(authState) {
@@ -151,41 +187,127 @@ fun SteamDepotRoot(container: AppContainer) {
             container.storageManager.resolveDownloadBaseDir(storageSettings.customRootPath).absolutePath
         }
 
+    LaunchedEffect(resolvedDownloadRoot, currentRoute, resumeTrigger) {
+        if (currentRoute == Routes.DOWNLOADS || currentRoute == Routes.SETTINGS) {
+            storageStats =
+                withContext(Dispatchers.IO) {
+                    container.storageManager.readStorageStats(resolvedDownloadRoot)
+                }
+        }
+        if (currentRoute == Routes.SETTINGS) {
+            cacheBytes =
+                withContext(Dispatchers.IO) {
+                    container.storageManager.calculateCacheBytes()
+                }
+        }
+    }
+
     val openAllFilesSettings: () -> Unit = {
         runCatching {
             context.startActivity(container.storageManager.buildAllFilesAccessIntent())
         }
     }
 
+    val navigateToTopLevel: (String) -> Unit = { target ->
+        if (target != currentRoute) {
+            navController.navigate(target) {
+                popUpTo(Routes.LIBRARY) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+    }
+
     Scaffold(
-        containerColor = palette.bg,
-        modifier = Modifier.fillMaxSize().statusBarsPadding(),
+        containerColor = colors.surface,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        modifier = Modifier.fillMaxSize(),
         bottomBar = {
             if (showBottomBar) {
-                MaritimeBottomBar(
-                    currentRoute = currentRoute,
-                    activeDownloadsCount = downloadState.badgeCount,
-                    onSelect = { target ->
-                        if (target != currentRoute) {
-                            navController.navigate(target) {
-                                popUpTo(Routes.LIBRARY) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
+                Column(modifier = Modifier.fillMaxWidth().background(colors.surface)) {
+                    val activeDownload = downloadState.active
+                    AnimatedVisibility(
+                        visible = activeDownload != null && currentRoute != Routes.DOWNLOADS,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut(),
+                    ) {
+                        if (activeDownload != null) {
+                            MiniActiveTransferBar(
+                                record = activeDownload,
+                                onOpenDownloads = { navigateToTopLevel(Routes.DOWNLOADS) },
+                                onPause = { container.downloadCoordinator.pauseActive() },
+                            )
                         }
-                    },
-                )
+                    }
+
+                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.65f))
+                    NavigationBar(
+                        containerColor = colors.surfaceContainer,
+                        tonalElevation = 0.dp,
+                    ) {
+                        TOP_LEVEL_TABS.forEach { tab ->
+                            val selected = currentRoute == tab.route
+                            val badgeCount = if (tab.route == Routes.DOWNLOADS) downloadState.badgeCount else 0
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { navigateToTopLevel(tab.route) },
+                                icon = {
+                                    BadgedBox(
+                                        badge = {
+                                            if (badgeCount > 0) {
+                                                Badge(
+                                                    containerColor = colors.primary,
+                                                    contentColor = colors.onPrimary,
+                                                ) {
+                                                    Text(text = badgeCount.toString(), fontSize = 10.sp)
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label,
+                                        )
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        text = tab.label,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 11.sp,
+                                    )
+                                },
+                                colors =
+                                    NavigationBarItemDefaults.colors(
+                                        selectedIconColor = colors.onPrimaryContainer,
+                                        selectedTextColor = colors.onSurface,
+                                        indicatorColor = colors.primaryContainer,
+                                        unselectedIconColor = colors.onSurfaceVariant,
+                                        unselectedTextColor = colors.onSurfaceVariant,
+                                    ),
+                            )
+                        }
+                    }
+                }
             }
         },
     ) { innerPadding ->
-        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .padding(bottom = innerPadding.calculateBottomPadding()),
+        ) {
             NavHost(
                 navController = navController,
-                startDestination = resolvedStartDestination,
+                startDestination = initialDestination,
+                enterTransition = { fadeIn(animationSpec = tween(180)) },
+                exitTransition = { fadeOut(animationSpec = tween(160)) },
             ) {
                 composable(Routes.SIGN_IN) {
                     SignInScreen(
                         authState = authState,
+                        onPrewarmConnection = { container.authManager.prewarmConnection() },
                         onStartQrLogin = { container.authManager.startQrLogin() },
                         onLoginWithCredentials = { user, pass ->
                             container.authManager.startCredentialsLogin(user, pass)
@@ -203,27 +325,42 @@ fun SteamDepotRoot(container: AppContainer) {
                 }
 
                 composable(Routes.LIBRARY) {
-                    LibraryScreen(
-                        games = games,
-                        connectionState = connectionState,
-                        isRefreshing = isRefreshingLibrary,
-                        syncProgress = librarySyncProgress,
-                        downloadState = downloadState,
-                        onRefresh = {
-                            scope.launch { container.libraryRepository.refreshOwnedGames() }
-                        },
-                        onOpenGame = { appId ->
-                            navController.navigate(Routes.detail(appId))
-                        },
-                        onOpenSignIn = {
-                            navController.navigate(Routes.SIGN_IN)
-                        },
-                    )
+                    Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+                        LibraryScreen(
+                            games = games,
+                            accountUsername = (authState as? AuthState.LoggedIn)?.username,
+                            connectionState = connectionState,
+                            isRefreshing = isRefreshingLibrary,
+                            syncProgress = librarySyncProgress,
+                            downloadState = downloadState,
+                            viewMode = storageSettings.libraryViewMode,
+                            onChangeViewMode = { mode ->
+                                scope.launch { container.storageManager.setLibraryViewMode(mode) }
+                            },
+                            onRefresh = {
+                                scope.launch { container.libraryRepository.refreshOwnedGames() }
+                            },
+                            onOpenGame = { appId ->
+                                navController.navigate(Routes.detail(appId))
+                            },
+                            onOpenSignIn = {
+                                navController.navigate(Routes.SIGN_IN)
+                            },
+                        )
+                    }
                 }
 
                 composable(
                     route = Routes.DETAIL,
                     arguments = listOf(navArgument("appId") { type = NavType.IntType }),
+                    enterTransition = {
+                        slideInHorizontally(animationSpec = tween(220)) { it / 6 } + fadeIn(tween(200))
+                    },
+                    exitTransition = { fadeOut(tween(150)) },
+                    popEnterTransition = { fadeIn(tween(180)) },
+                    popExitTransition = {
+                        slideOutHorizontally(animationSpec = tween(200)) { it / 6 } + fadeOut(tween(180))
+                    },
                 ) { entry ->
                     val appId = entry.arguments?.getInt("appId") ?: return@composable
                     val detailVm: GameDetailViewModel =
@@ -243,10 +380,13 @@ fun SteamDepotRoot(container: AppContainer) {
                         listSubdirectories = container.storageManager::listSubdirectories,
                         onRequestAllFilesAccess = openAllFilesSettings,
                         onBack = { navController.popBackStack() },
+                        onForceRefresh = { detailVm.loadAll(forceRefresh = true) },
                         onSelectOs = detailVm::selectOs,
                         onSelectBranch = detailVm::selectBranch,
                         onBranchPasswordChange = detailVm::setBranchPassword,
                         onToggleDepot = detailVm::toggleDepot,
+                        onSelectAllDepots = detailVm::selectAllMatchingDepots,
+                        onClearDepots = detailVm::clearSelectedDepots,
                         onTogglePinManifest = detailVm::togglePinManifestInputs,
                         onSetPinnedManifest = detailVm::setPinnedManifest,
                         onToggleVerify = detailVm::toggleVerifyChecksums,
@@ -254,10 +394,7 @@ fun SteamDepotRoot(container: AppContainer) {
                         onResetInstallDirectory = detailVm::resetInstallDirectory,
                         onStartDownload = {
                             if (detailVm.enqueueDownload()) {
-                                navController.navigate(Routes.DOWNLOADS) {
-                                    popUpTo(Routes.LIBRARY) { saveState = true }
-                                    launchSingleTop = true
-                                }
+                                navigateToTopLevel(Routes.DOWNLOADS)
                             }
                         },
                         onBindSaveTreeUri = detailVm::bindSaveTreeUri,
@@ -275,164 +412,106 @@ fun SteamDepotRoot(container: AppContainer) {
                 }
 
                 composable(Routes.DOWNLOADS) {
-                    DownloadsScreen(
-                        queueState = downloadState,
-                        storageRootPath = resolvedDownloadRoot,
-                        hasAllFilesAccess = hasAllFilesAccess,
-                        onRequestAllFilesAccess = openAllFilesSettings,
-                        onPauseActive = { container.downloadCoordinator.pauseActive() },
-                        onResumePaused = { container.downloadCoordinator.resumePaused(it) },
-                        onStartQueuedNow = { container.downloadCoordinator.startQueuedNow(it) },
-                        onCancelActive = { deleteFiles -> container.downloadCoordinator.cancelActive(deleteFiles) },
-                        onCancelPaused = { id, deleteFiles ->
-                            container.downloadCoordinator.cancelPaused(id, deleteFiles)
-                        },
-                        onRetryFailed = { container.downloadCoordinator.retryFailed(it) },
-                        onDismissFailed = { id, deleteFiles ->
-                            container.downloadCoordinator.dismissFailed(id, deleteFiles)
-                        },
-                        onRemoveQueued = { container.downloadCoordinator.removeQueued(it) },
-                        onVerifyCompleted = { container.downloadCoordinator.verifyCompleted(it) },
-                        onRemoveCompleted = { id, deleteFiles ->
-                            container.downloadCoordinator.removeCompleted(id, deleteFiles)
-                            if (deleteFiles) {
-                                scope.launch { container.libraryRepository.refreshLocalStatusBadges() }
-                            }
-                        },
-                    )
+                    Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+                        DownloadsScreen(
+                            queueState = downloadState,
+                            activeSpeedHistory = activeSpeedHistory,
+                            storageRootPath = resolvedDownloadRoot,
+                            storageStats = storageStats,
+                            hasAllFilesAccess = hasAllFilesAccess,
+                            onOpenGame = { appId -> navController.navigate(Routes.detail(appId)) },
+                            onRequestAllFilesAccess = openAllFilesSettings,
+                            onPauseActive = { container.downloadCoordinator.pauseActive() },
+                            onResumePaused = { container.downloadCoordinator.resumePaused(it) },
+                            onStartQueuedNow = { container.downloadCoordinator.startQueuedNow(it) },
+                            onCancelActive = { deleteFiles -> container.downloadCoordinator.cancelActive(deleteFiles) },
+                            onCancelPaused = { id, deleteFiles ->
+                                container.downloadCoordinator.cancelPaused(id, deleteFiles)
+                            },
+                            onRetryFailed = { container.downloadCoordinator.retryFailed(it) },
+                            onDismissFailed = { id, deleteFiles ->
+                                container.downloadCoordinator.dismissFailed(id, deleteFiles)
+                            },
+                            onRemoveQueued = { container.downloadCoordinator.removeQueued(it) },
+                            onVerifyCompleted = { container.downloadCoordinator.verifyCompleted(it) },
+                            onRemoveCompleted = { id, deleteFiles ->
+                                container.downloadCoordinator.removeCompleted(id, deleteFiles)
+                                if (deleteFiles) {
+                                    scope.launch { container.libraryRepository.refreshLocalStatusBadges() }
+                                }
+                            },
+                        )
+                    }
                 }
 
                 composable(Routes.SETTINGS) {
-                    SettingsScreen(
-                        authState = authState,
-                        storageSettings = storageSettings,
-                        storageRootPath = resolvedDownloadRoot,
-                        defaultDownloadRootPath = defaultDownloadRoot,
-                        externalStorageRootPath = externalStorageRoot,
-                        suggestedDownloadRoots = suggestedDownloadRoots,
-                        hasAllFilesAccess = hasAllFilesAccess,
-                        listSubdirectories = container.storageManager::listSubdirectories,
-                        onSignIn = { navController.navigate(Routes.SIGN_IN) },
-                        onSignOut = {
-                            container.authManager.signOut()
-                            navController.navigate(Routes.SIGN_IN) {
-                                popUpTo(0) { inclusive = true }
-                            }
-                        },
-                        onRequestAllFilesAccess = openAllFilesSettings,
-                        onSetCustomRootPath = { picked ->
-                            scope.launch {
-                                container.storageManager.setCustomRootPath(picked)
-                                container.libraryRepository.refreshLocalStatusBadges()
-                            }
-                        },
-                        onSetMaxDownloads = { count ->
-                            scope.launch { container.storageManager.setMaxConcurrentDownloads(count) }
-                        },
-                        onSetVerifyDownloads = { enabled ->
-                            scope.launch { container.storageManager.setVerifyAfterDownload(enabled) }
-                        },
-                        onSetAutoSnapshot = { enabled ->
-                            scope.launch { container.storageManager.setAutoSnapshotBeforeSync(enabled) }
-                        },
-                        onSetDownloadRegionCellId = { cellId ->
-                            scope.launch { container.storageManager.setDownloadRegionCellId(cellId) }
-                        },
-                        onResetCdnCache = {
-                            container.storageManager.resetCdnProbeCache()
-                        },
-                    )
+                    Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+                        SettingsScreen(
+                            authState = authState,
+                            storageSettings = storageSettings,
+                            storageRootPath = resolvedDownloadRoot,
+                            storageStats = storageStats,
+                            cacheBytes = cacheBytes,
+                            defaultDownloadRootPath = defaultDownloadRoot,
+                            externalStorageRootPath = externalStorageRoot,
+                            suggestedDownloadRoots = suggestedDownloadRoots,
+                            hasAllFilesAccess = hasAllFilesAccess,
+                            listSubdirectories = container.storageManager::listSubdirectories,
+                            onSignIn = { navController.navigate(Routes.SIGN_IN) },
+                            onSignOut = {
+                                container.authManager.signOut()
+                                navController.navigate(Routes.SIGN_IN) {
+                                    popUpTo(0) { inclusive = true }
+                                }
+                            },
+                            onRequestAllFilesAccess = openAllFilesSettings,
+                            onSetCustomRootPath = { picked ->
+                                scope.launch {
+                                    container.storageManager.setCustomRootPath(picked)
+                                    container.libraryRepository.refreshLocalStatusBadges()
+                                }
+                            },
+                            onSetMaxDownloads = { count ->
+                                scope.launch { container.storageManager.setMaxConcurrentDownloads(count) }
+                            },
+                            onSetVerifyDownloads = { enabled ->
+                                scope.launch { container.storageManager.setVerifyAfterDownload(enabled) }
+                            },
+                            onSetAutoSnapshot = { enabled ->
+                                scope.launch { container.storageManager.setAutoSnapshotBeforeSync(enabled) }
+                            },
+                            onSetDownloadRegionCellId = { cellId ->
+                                scope.launch { container.storageManager.setDownloadRegionCellId(cellId) }
+                            },
+                            onSetThemeMode = { mode ->
+                                scope.launch { container.storageManager.setThemeMode(mode) }
+                            },
+                            onSetUseDynamicColor = { enabled ->
+                                scope.launch { container.storageManager.setUseDynamicColor(enabled) }
+                            },
+                            onSetAmoledDark = { enabled ->
+                                scope.launch { container.storageManager.setAmoledDark(enabled) }
+                            },
+                            onSetLibraryViewMode = { mode ->
+                                scope.launch { container.storageManager.setLibraryViewMode(mode) }
+                            },
+                            onResetCdnCache = {
+                                container.storageManager.resetCdnProbeCache()
+                            },
+                            onClearMetadataCache = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        container.libraryRepository.clearMemoryDetailsCache()
+                                        container.storageManager.clearMetadataAndImageCache()
+                                        runCatching { SingletonImageLoader.get(context).memoryCache?.clear() }
+                                        cacheBytes = container.storageManager.calculateCacheBytes()
+                                    }
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun MaritimeBottomBar(
-    currentRoute: String?,
-    activeDownloadsCount: Int,
-    onSelect: (String) -> Unit,
-) {
-    val palette = LocalMaritimePalette.current
-    Column(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .background(palette.bg)
-                .navigationBarsPadding(),
-    ) {
-        HorizontalDivider(color = palette.border)
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceAround,
-        ) {
-            BottomNavItem(
-                label = "Library",
-                icon = Icons.Rounded.GridView,
-                selected = currentRoute == Routes.LIBRARY,
-                badgeCount = 0,
-                onClick = { onSelect(Routes.LIBRARY) },
-                modifier = Modifier.weight(1f),
-            )
-            BottomNavItem(
-                label = "Downloads",
-                icon = Icons.Rounded.Download,
-                selected = currentRoute == Routes.DOWNLOADS,
-                badgeCount = activeDownloadsCount,
-                onClick = { onSelect(Routes.DOWNLOADS) },
-                modifier = Modifier.weight(1f),
-            )
-            BottomNavItem(
-                label = "Settings",
-                icon = Icons.Rounded.Settings,
-                selected = currentRoute == Routes.SETTINGS,
-                badgeCount = 0,
-                onClick = { onSelect(Routes.SETTINGS) },
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
-}
-
-@Composable
-private fun BottomNavItem(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    badgeCount: Int,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val palette = LocalMaritimePalette.current
-    val tint = if (selected) MaterialTheme.colorScheme.onBackground else palette.muted
-    Column(
-        modifier = modifier.clickable(onClick = onClick).padding(vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        BadgedBox(
-            badge = {
-                if (badgeCount > 0) {
-                    Badge(containerColor = palette.secondary) {
-                        Text(text = badgeCount.toString(), fontSize = 10.sp)
-                    }
-                }
-            },
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = tint,
-                modifier = Modifier.size(22.dp),
-            )
-        }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp),
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            color = tint,
-        )
     }
 }

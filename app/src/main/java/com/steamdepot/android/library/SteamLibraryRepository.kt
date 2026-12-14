@@ -29,8 +29,8 @@ class SteamLibraryRepository(
 ) {
     companion object {
         private const val TAG = "SteamLibrary"
-        private const val PACKAGE_BATCH_SIZE = 30
-        private const val APP_STREAM_BATCH_SIZE = 15
+        private const val PACKAGE_BATCH_SIZE = 60
+        private const val APP_STREAM_BATCH_SIZE = 40
         private const val PICS_TIMEOUT_MS = 20_000L
         private const val RPC_TIMEOUT_MS = 15_000L
         private val json =
@@ -42,6 +42,9 @@ class SteamLibraryRepository(
 
     private val cacheFile: File
         get() = File(context.cacheDir, "steam_library_cache_v1.json")
+
+    private val detailsCacheDir: File
+        get() = File(context.cacheDir, "game_details_v1")
 
     private val syncMutex = Mutex()
 
@@ -56,16 +59,55 @@ class SteamLibraryRepository(
 
     private val detailsCache = LinkedHashMap<Int, GameDetails>()
 
+    fun getCachedGameSummary(appId: Int): GameSummary? = _games.value.firstOrNull { it.appId == appId }
+
+    fun getCachedGameDetailsInMemory(appId: Int): GameDetails? =
+        synchronized(detailsCache) {
+            detailsCache[appId]
+        }
+
+    suspend fun getCachedGameDetails(appId: Int): GameDetails? =
+        withContext(Dispatchers.IO) {
+            getCachedGameDetailsInMemory(appId)?.let { return@withContext it }
+            val file = File(detailsCacheDir, "$appId.json")
+            if (!file.isFile) return@withContext null
+            runCatching {
+                val parsed = json.decodeFromString<GameDetails>(file.readText())
+                synchronized(detailsCache) {
+                    detailsCache[appId] = parsed
+                }
+                parsed
+            }.onFailure { error ->
+                AppLog.w(TAG, "Failed to read cached GameDetails for AppID $appId", error)
+            }.getOrNull()
+        }
+
+    fun clearMemoryDetailsCache() {
+        synchronized(detailsCache) {
+            detailsCache.clear()
+        }
+    }
+
     suspend fun loadCachedLibrary() =
         withContext(Dispatchers.IO) {
             if (!cacheFile.exists()) return@withContext
             runCatching {
                 val decoded = json.decodeFromString<List<GameSummary>>(cacheFile.readText())
+                // Emit cached list immediately so UI paints on frame 1 without waiting for storage I/O
+                if (_games.value.isEmpty()) {
+                    _games.value = decoded
+                }
                 val customRoot = storageManager.settings.first().customRootPath
+                val downloadedDirNames = storageManager.scanDownloadedDirNames(customRoot)
                 _games.value =
                     decoded.map { summary ->
                         summary.copy(
-                            isDownloaded = storageManager.isGameDownloaded(summary.appId, summary.name, customRoot),
+                            isDownloaded =
+                                storageManager.isGameDownloadedInSnapshot(
+                                    summary.appId,
+                                    summary.name,
+                                    downloadedDirNames,
+                                ),
                         )
                     }
             }.onFailure { e ->
@@ -86,8 +128,9 @@ class SteamLibraryRepository(
             _isRefreshing.value = true
             try {
                 val customRoot = storageManager.settings.first().customRootPath
+                val downloadedDirNames = storageManager.scanDownloadedDirNames(customRoot)
                 val isDownloadedCheck: (Int, String) -> Boolean = { appId, name ->
-                    storageManager.isGameDownloaded(appId, name, customRoot)
+                    storageManager.isGameDownloadedInSnapshot(appId, name, downloadedDirNames)
                 }
 
                 // Phase A: Single-RPC Player.GetOwnedGames (~300ms) -> immediate library display
@@ -199,6 +242,7 @@ class SteamLibraryRepository(
                         }
                     }
                 }
+                persistDetailsBatch(batchDetails)
                 val updated = SteamLibraryMerger.mergePicsBatch(_games.value, batchDetails, isDownloadedCheck)
                 _games.value = updated
                 chunksSinceSave += 1
@@ -247,16 +291,23 @@ class SteamLibraryRepository(
             synchronized(detailsCache) {
                 detailsCache[appId] = parsed
             }
+            persistDetails(parsed)
             parsed
         }
 
     suspend fun refreshLocalStatusBadges() =
         withContext(Dispatchers.IO) {
             val customRoot = storageManager.settings.first().customRootPath
+            val downloadedDirNames = storageManager.scanDownloadedDirNames(customRoot)
             _games.value =
                 _games.value.map { summary ->
                     summary.copy(
-                        isDownloaded = storageManager.isGameDownloaded(summary.appId, summary.name, customRoot),
+                        isDownloaded =
+                            storageManager.isGameDownloadedInSnapshot(
+                                summary.appId,
+                                summary.name,
+                                downloadedDirNames,
+                            ),
                     )
                 }
         }
@@ -319,6 +370,25 @@ class SteamLibraryRepository(
 
     private fun persistCache(games: List<GameSummary>) {
         runCatching { cacheFile.writeText(json.encodeToString(games)) }
+    }
+
+    private fun persistDetails(details: GameDetails) {
+        if (details.type != "game" && details.type != "application") return
+        runCatching {
+            val dir = detailsCacheDir.apply { mkdirs() }
+            File(dir, "${details.appId}.json").writeText(json.encodeToString(details))
+        }
+    }
+
+    private fun persistDetailsBatch(batch: List<GameDetails>) {
+        runCatching {
+            val dir = detailsCacheDir.apply { mkdirs() }
+            for (details in batch) {
+                if (details.type == "game" || details.type == "application") {
+                    File(dir, "${details.appId}.json").writeText(json.encodeToString(details))
+                }
+            }
+        }
     }
 
     private data class PicsBatchResult(

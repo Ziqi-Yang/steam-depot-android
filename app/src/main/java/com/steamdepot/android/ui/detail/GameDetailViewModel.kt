@@ -11,6 +11,7 @@ import com.steamdepot.android.cloud.CloudUploadCandidate
 import com.steamdepot.android.cloud.SaveSnapshot
 import com.steamdepot.android.download.AppDownloadRequest
 import com.steamdepot.android.library.GameDetails
+import com.steamdepot.android.library.GameSummary
 import com.steamdepot.android.logging.AppLog
 import com.steamdepot.android.storage.SaveFolderBinding
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,7 +23,9 @@ import kotlinx.coroutines.launch
 
 data class GameDetailUiState(
     val appId: Int,
+    val summary: GameSummary? = null,
     val isLoadingDetails: Boolean = true,
+    val isRefreshingDetails: Boolean = false,
     val details: GameDetails? = null,
     val selectedOs: String = "windows",
     val selectedBranch: String = "public",
@@ -62,85 +65,148 @@ class GameDetailViewModel(
             }
     }
 
-    private val _state = MutableStateFlow(GameDetailUiState(appId = appId))
+    private val _state =
+        MutableStateFlow(
+            GameDetailUiState(
+                appId = appId,
+                summary = container.libraryRepository.getCachedGameSummary(appId),
+                details = container.libraryRepository.getCachedGameDetailsInMemory(appId),
+                isLoadingDetails = container.libraryRepository.getCachedGameDetailsInMemory(appId) == null,
+            ),
+        )
     val state: StateFlow<GameDetailUiState> = _state.asStateFlow()
 
     init {
         loadAll()
     }
 
+    private fun applyLoadedDetails(
+        details: GameDetails,
+        defaultDir: String,
+        keepExistingSelection: Boolean,
+    ) {
+        val initialBranch =
+            details.branches.firstOrNull { it.name == "public" }?.name
+                ?: details.branches.firstOrNull()?.name
+                ?: "public"
+        val platforms = details.availablePlatforms
+        val initialOs =
+            when {
+                "windows" in platforms -> "windows"
+                platforms.isNotEmpty() -> platforms.first()
+                else -> "windows"
+            }
+        val matchingDepots =
+            if (platforms.isEmpty()) {
+                emptySet()
+            } else {
+                details.depots
+                    .filter { it.matchesOs(initialOs) }
+                    .map { it.depotId }
+                    .toSet()
+            }
+        _state.update { current ->
+            val preserveSelection = keepExistingSelection && current.details != null && current.selectedDepotIds.isNotEmpty()
+            current.copy(
+                isLoadingDetails = false,
+                isRefreshingDetails = false,
+                details = details,
+                selectedOs = if (preserveSelection && current.selectedOs in platforms) current.selectedOs else initialOs,
+                selectedBranch =
+                    if (preserveSelection && details.branches.any { it.name == current.selectedBranch }) {
+                        current.selectedBranch
+                    } else {
+                        initialBranch
+                    },
+                selectedDepotIds = if (preserveSelection) current.selectedDepotIds else matchingDepots,
+                defaultInstallDirectory = defaultDir,
+                installDirectory = if (current.hasCustomInstallDirectory) current.installDirectory else defaultDir,
+            )
+        }
+    }
+
     fun loadAll(forceRefresh: Boolean = false) {
+        // Launch PICS details and Steam Cloud inspection concurrently instead of sequentially
         viewModelScope.launch {
             val settings = container.storageManager.settings.first()
-            _state.update {
-                it.copy(
-                    isLoadingDetails = true,
+            val cachedDetails =
+                if (!forceRefresh) {
+                    container.libraryRepository.getCachedGameDetails(appId)
+                } else {
+                    _state.value.details
+                }
+            val cachedSummary = container.libraryRepository.getCachedGameSummary(appId)
+
+            _state.update { current ->
+                current.copy(
+                    summary = cachedSummary ?: current.summary,
                     verifyChecksums = settings.verifyAfterDownload,
                     autoSnapshotEnabled = settings.autoSnapshotBeforeSync,
                     errorMessage = null,
                 )
             }
 
+            if (cachedDetails != null) {
+                val defaultDir = container.storageManager.defaultGameDir(appId, cachedDetails.name).absolutePath
+                applyLoadedDetails(
+                    details = cachedDetails,
+                    defaultDir = defaultDir,
+                    keepExistingSelection = _state.value.details != null,
+                )
+            }
+
             if (container.steamClientManager.isLoggedIn) {
-                runCatching {
-                    container.libraryRepository.fetchGameDetails(appId, forceRefresh)
-                }.onSuccess { details ->
-                    val defaultDir = container.storageManager.defaultGameDir(appId, details.name).absolutePath
-                    val initialBranch =
-                        details.branches.firstOrNull { it.name == "public" }?.name
-                            ?: details.branches.firstOrNull()?.name
-                            ?: "public"
-                    val platforms = details.availablePlatforms
-                    val initialOs =
-                        when {
-                            "windows" in platforms -> "windows"
-                            platforms.isNotEmpty() -> platforms.first()
-                            else -> "windows"
-                        }
-                    val matchingDepots =
-                        if (platforms.isEmpty()) {
-                            emptySet()
-                        } else {
-                            details.depots
-                                .filter { it.matchesOs(initialOs) }
-                                .map { it.depotId }
-                                .toSet()
-                        }
-                    _state.update { current ->
-                        current.copy(
-                            isLoadingDetails = false,
-                            details = details,
-                            selectedOs = initialOs,
-                            selectedBranch = initialBranch,
-                            selectedDepotIds = matchingDepots,
-                            defaultInstallDirectory = defaultDir,
-                            installDirectory = if (current.hasCustomInstallDirectory) current.installDirectory else defaultDir,
+                val needsNetworkFetch = forceRefresh || cachedDetails == null
+                if (needsNetworkFetch) {
+                    _state.update {
+                        it.copy(
+                            isLoadingDetails = it.details == null,
+                            isRefreshingDetails = it.details != null,
                         )
                     }
-                }.onFailure { error ->
-                    AppLog.w(TAG, "Failed to load PICS details for AppID $appId", error)
-                    val fallbackDir = container.storageManager.defaultGameDir(appId, "app_$appId").absolutePath
-                    _state.update { current ->
-                        current.copy(
-                            isLoadingDetails = false,
-                            defaultInstallDirectory = fallbackDir,
-                            installDirectory = if (current.hasCustomInstallDirectory) current.installDirectory else fallbackDir,
-                            errorMessage = error.message ?: "Could not load Steam metadata for AppID $appId.",
+                    runCatching {
+                        container.libraryRepository.fetchGameDetails(appId, forceRefresh)
+                    }.onSuccess { details ->
+                        val defaultDir = container.storageManager.defaultGameDir(appId, details.name).absolutePath
+                        applyLoadedDetails(
+                            details = details,
+                            defaultDir = defaultDir,
+                            keepExistingSelection = cachedDetails != null,
                         )
+                    }.onFailure { error ->
+                        AppLog.w(TAG, "Failed to load PICS details for AppID $appId", error)
+                        val fallbackName = _state.value.summary?.name ?: "app_$appId"
+                        val fallbackDir = container.storageManager.defaultGameDir(appId, fallbackName).absolutePath
+                        _state.update { current ->
+                            current.copy(
+                                isLoadingDetails = false,
+                                isRefreshingDetails = false,
+                                defaultInstallDirectory = current.defaultInstallDirectory.ifBlank { fallbackDir },
+                                installDirectory =
+                                    if (current.hasCustomInstallDirectory) {
+                                        current.installDirectory
+                                    } else {
+                                        current.defaultInstallDirectory.ifBlank { fallbackDir }
+                                    },
+                                errorMessage = error.message ?: "Could not load Steam metadata for AppID $appId.",
+                            )
+                        }
                     }
                 }
-            } else {
-                val fallbackDir = container.storageManager.defaultGameDir(appId, "app_$appId").absolutePath
+            } else if (cachedDetails == null) {
+                val fallbackName = _state.value.summary?.name ?: "app_$appId"
+                val fallbackDir = container.storageManager.defaultGameDir(appId, fallbackName).absolutePath
                 _state.update { current ->
                     current.copy(
                         isLoadingDetails = false,
+                        isRefreshingDetails = false,
                         defaultInstallDirectory = fallbackDir,
                         installDirectory = if (current.hasCustomInstallDirectory) current.installDirectory else fallbackDir,
                     )
                 }
             }
-            refreshCloud()
         }
+        refreshCloud()
     }
 
     fun refreshInstallPathFromSettings() {
@@ -242,6 +308,22 @@ class GameDetailViewModel(
                 }
             current.copy(selectedDepotIds = updated)
         }
+    }
+
+    fun selectAllMatchingDepots() {
+        val current = _state.value
+        val matching =
+            current.details
+                ?.depots
+                ?.filter { it.matchesOs(current.selectedOs) }
+                ?.map { it.depotId }
+                ?.toSet()
+                .orEmpty()
+        _state.update { it.copy(selectedDepotIds = matching) }
+    }
+
+    fun clearSelectedDepots() {
+        _state.update { it.copy(selectedDepotIds = emptySet()) }
     }
 
     fun togglePinManifestInputs() {

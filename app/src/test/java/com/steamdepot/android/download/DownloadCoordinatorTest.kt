@@ -192,4 +192,38 @@ class DownloadCoordinatorTest {
         )
         assertEquals(1, coordinator.state.value.queued.size)
     }
+
+    @Test
+    fun `activeSpeedHistory tracks rolling 32-sample sparkline buffer and clears on pause or finish`() {
+        val coordinator =
+            DownloadCoordinator(
+                serviceLauncher = { _, _ -> },
+                stateStorageFile = null,
+            )
+        coordinator.enqueue(
+            AppDownloadRequest(
+                appId = 2868840,
+                gameName = "Slay the Spire 2",
+                installDirectory = "/tmp/sts2",
+            ),
+        )
+        coordinator.takeNextQueued()
+        assertTrue(coordinator.activeSpeedHistory.value.isEmpty())
+
+        for (i in 1..40) {
+            coordinator.updateActive {
+                it.copy(
+                    status = TransferStatus.DOWNLOADING,
+                    bytesPerSecond = i * 1_000_000L,
+                )
+            }
+        }
+        val history = coordinator.activeSpeedHistory.value
+        assertEquals(32, history.size)
+        assertEquals(9_000_000L, history.first())
+        assertEquals(40_000_000L, history.last())
+
+        coordinator.pauseCurrentActive()
+        assertTrue(coordinator.activeSpeedHistory.value.isEmpty())
+    }
 }
