@@ -32,12 +32,19 @@ data class SaveFolderBinding(
     val displayLabel: String = "",
 )
 
+data class DownloadRegionOption(
+    val cellId: Int,
+    val label: String,
+    val subtitle: String,
+)
+
 data class StorageSettings(
     val customRootPath: String? = null,
     val maxConcurrentDownloads: Int = 16,
     val verifyAfterDownload: Boolean = true,
     val autoSnapshotBeforeSync: Boolean = true,
     val snapshotRetentionCount: Int = 10,
+    val downloadRegionCellId: Int = 0,
     val saveBindings: Map<Int, SaveFolderBinding> = emptyMap(),
 )
 
@@ -50,7 +57,45 @@ class StorageManager(
         private val KEY_VERIFY_DOWNLOADS = booleanPreferencesKey("verify_after_download")
         private val KEY_AUTO_SNAPSHOT = booleanPreferencesKey("auto_snapshot_before_sync")
         private val KEY_SNAPSHOT_RETENTION = intPreferencesKey("snapshot_retention_count")
+        private val KEY_DOWNLOAD_REGION_CELL_ID = intPreferencesKey("download_region_cell_id")
         private val KEY_SAVE_BINDINGS = stringPreferencesKey("save_bindings_json")
+
+        val DOWNLOAD_REGION_OPTIONS: List<DownloadRegionOption> =
+            listOf(
+                DownloadRegionOption(
+                    cellId = 0,
+                    label = "Auto (Steam)",
+                    subtitle = "Steam-assigned region with automatic nearby-edge benchmarking",
+                ),
+                DownloadRegionOption(
+                    cellId = 47,
+                    label = "China - Shanghai",
+                    subtitle = "Mainland China domestic CDN (Cell 47)",
+                ),
+                DownloadRegionOption(
+                    cellId = 48,
+                    label = "China - Beijing",
+                    subtitle = "Mainland China domestic CDN (Cell 48)",
+                ),
+                DownloadRegionOption(
+                    cellId = 33,
+                    label = "Hong Kong",
+                    subtitle = "East Asia SteamCache (Cell 33)",
+                ),
+                DownloadRegionOption(
+                    cellId = 32,
+                    label = "Tokyo",
+                    subtitle = "Japan SteamCache (Cell 32)",
+                ),
+                DownloadRegionOption(
+                    cellId = 108,
+                    label = "Global CDN",
+                    subtitle = "Global Akamai / Fastly / Alibaba edges (Cell 108)",
+                ),
+            )
+
+        fun downloadRegionLabel(cellId: Int): String =
+            DOWNLOAD_REGION_OPTIONS.firstOrNull { it.cellId == cellId }?.label ?: "Custom (Cell $cellId)"
 
         private val json =
             Json {
@@ -76,6 +121,7 @@ class StorageManager(
                 verifyAfterDownload = prefs[KEY_VERIFY_DOWNLOADS] ?: true,
                 autoSnapshotBeforeSync = prefs[KEY_AUTO_SNAPSHOT] ?: true,
                 snapshotRetentionCount = (prefs[KEY_SNAPSHOT_RETENTION] ?: 10).coerceIn(1, 50),
+                downloadRegionCellId = (prefs[KEY_DOWNLOAD_REGION_CELL_ID] ?: 0).coerceAtLeast(0),
                 saveBindings = parsedBindings,
             )
         }
@@ -234,6 +280,13 @@ class StorageManager(
         context.settingsDataStore.edit { prefs ->
             prefs[KEY_AUTO_SNAPSHOT] = enabled
         }
+    }
+
+    suspend fun setDownloadRegionCellId(cellId: Int) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_DOWNLOAD_REGION_CELL_ID] = cellId.coerceAtLeast(0)
+        }
+        resetCdnProbeCache()
     }
 
     suspend fun setSaveBinding(binding: SaveFolderBinding) {

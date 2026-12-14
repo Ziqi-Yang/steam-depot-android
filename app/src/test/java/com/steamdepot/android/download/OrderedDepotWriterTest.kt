@@ -4,12 +4,16 @@ import `in`.dragonbra.javasteam.types.ChunkData
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.RandomAccessFile
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class OrderedDepotWriterTest {
     @get:Rule
@@ -92,6 +96,7 @@ class OrderedDepotWriterTest {
 
         val finalBytes = File(installDir, "data/resources.gpak").readBytes()
         assertArrayEquals(chunk0 + chunk1 + chunk2, finalBytes)
+        writer2.flushCheckpoint()
         assertEquals(totalSize, OrderedDepotWriter.readCheckpointProgressBytes(installDir))
 
         // Third restart: already completed -> 0 chunks needed in 0ms
@@ -139,5 +144,74 @@ class OrderedDepotWriterTest {
         assertEquals(1024L, plan.startingOffset)
         assertEquals(1, plan.neededChunks.size)
         assertEquals(1024L, target.length())
+    }
+
+    @Test
+    fun `writeSingleChunkFile writes bytes, marks executable, blocks traversal, and checkpoints`() {
+        val installDir = File(tempFolder.root, "single_chunk").apply { mkdirs() }
+        val payload = "#!/bin/sh\necho hello\n".toByteArray()
+        val writer = OrderedDepotWriter(installDir, depotId = 108603, manifestId = 555L)
+
+        writer.writeSingleChunkFile("bin/start.sh", payload, executable = true)
+        writer.flushCheckpoint()
+
+        val writtenFile = File(installDir, "bin/start.sh")
+        assertTrue(writtenFile.isFile)
+        assertArrayEquals(payload, writtenFile.readBytes())
+        assertTrue(writtenFile.canExecute())
+        assertEquals(payload.size.toLong(), OrderedDepotWriter.readCheckpointProgressBytes(installDir))
+
+        val chunk = ChunkData(ByteArray(20) { 4 }, FastChunkCrypto.steamAdler32(payload), 0L, payload.size, payload.size)
+        val resumedWriter = OrderedDepotWriter(installDir, depotId = 108603, manifestId = 555L)
+        val plan = resumedWriter.planFileResume("bin/start.sh", payload.size.toLong(), listOf(chunk))
+        assertTrue(plan.alreadyCompleted)
+        assertTrue(plan.neededChunks.isEmpty())
+
+        assertThrows(SecurityException::class.java) {
+            writer.writeSingleChunkFile("../escape.txt", payload, executable = false)
+        }
+    }
+
+    @Test
+    fun `concurrent markFileCompleted calls coalesce into bounded checkpoint writes`() {
+        val installDir = File(tempFolder.root, "coalesce_cp").apply { mkdirs() }
+        val writer = OrderedDepotWriter(installDir, depotId = 99, manifestId = 100L)
+        val threadCount = 16
+        val filesPerThread = 10
+        val startGate = CountDownLatch(1)
+        val doneGate = CountDownLatch(threadCount)
+        val pool = Executors.newFixedThreadPool(threadCount)
+
+        try {
+            repeat(threadCount) { t ->
+                pool.execute {
+                    try {
+                        startGate.await(5, TimeUnit.SECONDS)
+                        repeat(filesPerThread) { i ->
+                            writer.markFileCompleted("media/xml/file_${t}_$i.xml")
+                        }
+                    } finally {
+                        doneGate.countDown()
+                    }
+                }
+            }
+            startGate.countDown()
+            assertTrue(doneGate.await(10, TimeUnit.SECONDS))
+        } finally {
+            pool.shutdownNow()
+        }
+
+        // Wait briefly for the single scheduled async checkpoint write to finish
+        Thread.sleep(150L)
+        val asyncSaves = writer.checkpointSaveCount.get()
+        assertTrue(
+            "160 concurrent completions must coalesce into <=2 async checkpoint saves (got $asyncSaves)",
+            asyncSaves in 1..2,
+        )
+
+        writer.flushCheckpoint()
+        val cpText = File(installDir, "${OrderedDepotWriter.CONFIG_DIR_NAME}/resume_99_v1.json").readText()
+        assertTrue(cpText.contains("media/xml/file_0_0.xml"))
+        assertTrue(cpText.contains("media/xml/file_15_9.xml"))
     }
 }

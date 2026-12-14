@@ -13,13 +13,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.steamdepot.android.BuildConfig
 import com.steamdepot.android.steam.AuthState
+import com.steamdepot.android.storage.StorageManager
 import com.steamdepot.android.storage.StorageSettings
 import com.steamdepot.android.ui.components.BorderedContainer
 import com.steamdepot.android.ui.components.DirectoryPickerDialog
@@ -60,10 +64,12 @@ fun SettingsScreen(
     onSetMaxDownloads: (Int) -> Unit,
     onSetVerifyDownloads: (Boolean) -> Unit,
     onSetAutoSnapshot: (Boolean) -> Unit,
+    onSetDownloadRegionCellId: (Int) -> Unit,
     onResetCdnCache: () -> Unit,
 ) {
     val palette = LocalMaritimePalette.current
     var showDirectoryPicker by rememberSaveable { mutableStateOf(false) }
+    var showRegionPicker by rememberSaveable { mutableStateOf(false) }
     var cdnResetFeedback by rememberSaveable { mutableStateOf(false) }
 
     Column(
@@ -282,6 +288,45 @@ fun SettingsScreen(
                             modifier =
                                 Modifier
                                     .fillMaxWidth()
+                                    .clickable { showRegionPicker = true }
+                                    .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Download Region",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                                Text(
+                                    text = StorageManager.downloadRegionLabel(storageSettings.downloadRegionCellId),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                                    color = palette.muted,
+                                )
+                            }
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surface)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = "Change",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = palette.border)
+
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
                                     .clickable {
                                         onResetCdnCache()
                                         cdnResetFeedback = true
@@ -339,6 +384,66 @@ fun SettingsScreen(
             onConfirm = { picked -> onSetCustomRootPath(picked) },
             onResetDefault = { onSetCustomRootPath(null) },
             onDismiss = { showDirectoryPicker = false },
+        )
+    }
+
+    if (showRegionPicker) {
+        AlertDialog(
+            onDismissRequest = { showRegionPicker = false },
+            containerColor = palette.bg,
+            title = {
+                Text(
+                    text = "Download Region",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (option in StorageManager.DOWNLOAD_REGION_OPTIONS) {
+                        val selected = option.cellId == storageSettings.downloadRegionCellId
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        onSetDownloadRegionCellId(option.cellId)
+                                        cdnResetFeedback = false
+                                        showRegionPicker = false
+                                    }.padding(horizontal = 6.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = {
+                                    onSetDownloadRegionCellId(option.cellId)
+                                    cdnResetFeedback = false
+                                    showRegionPicker = false
+                                },
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = option.label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                                Text(
+                                    text = option.subtitle,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.sp),
+                                    color = palette.muted,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showRegionPicker = false }) {
+                    Text("Close")
+                }
+            },
         )
     }
 }

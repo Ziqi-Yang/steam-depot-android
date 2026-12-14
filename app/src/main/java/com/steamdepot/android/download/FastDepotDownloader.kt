@@ -75,6 +75,8 @@ class FastDepotDownloader(
         private const val FRONTIER_HEDGE_DELAY_MS = 3_000L
         private const val FRONTIER_WATCHDOG_TICK_MS = 500L
         private const val PROGRESS_EMIT_INTERVAL_MS = 300L
+        private const val HOST_STATS_LOG_INTERVAL_MS = 15_000L
+        private const val SMALL_FILE_DISK_WRITERS = 4
         private val depotKeyCache = ConcurrentHashMap<Pair<Int, Int>, ByteArray>()
     }
 
@@ -99,6 +101,13 @@ class FastDepotDownloader(
         val encryptedBytes: ByteArray,
     )
 
+    private data class ReadySmallFile(
+        val relativePath: String,
+        val data: ByteArray,
+        val executable: Boolean,
+        val lease: DownloadByteBudget.Lease,
+    )
+
     private class InFlightChunkTracker(
         val work: ChunkWorkItem,
         val startedAtMs: Long = System.currentTimeMillis(),
@@ -111,6 +120,7 @@ class FastDepotDownloader(
     suspend fun download(
         request: AppDownloadRequest,
         maxConcurrentDownloads: Int,
+        overrideCellId: Int = 0,
         onProgress: (DownloadProgressSnapshot) -> Unit,
     ) {
         val installDir = File(request.installDirectory)
@@ -164,9 +174,10 @@ class FastDepotDownloader(
                     clientManager.content.fetchCdnAuthTokenOrNull(appId, depotId, host)
                 },
             )
+        val effectiveCellId = if (overrideCellId > 0) overrideCellId else (clientManager.client.cellID ?: 0)
         cdnPool.loadFromSteam(
             steamContent = clientManager.content,
-            cellId = clientManager.client.cellID ?: 0,
+            cellId = effectiveCellId,
             appId = request.appId,
         )
 
@@ -264,6 +275,7 @@ class FastDepotDownloader(
                 appId = request.appId,
                 depotId = sampleChunk.first,
                 sampleChunkIdHex = Strings.toHex(sampleChunk.second.chunkID!!),
+                allowSmallPoolBenchmark = overrideCellId == 0,
             )
         }
         activeHostLabel = cdnPool.currentFastestHostName()
@@ -365,6 +377,7 @@ class FastDepotDownloader(
                     launch(Dispatchers.Default) {
                         var lastSampleNs = System.nanoTime()
                         var lastSampleBytes = 0L
+                        var lastHostStatsLogMs = System.currentTimeMillis()
                         var emaSpeed = 0.0
                         while (isActive) {
                             delay(PROGRESS_EMIT_INTERVAL_MS)
@@ -376,6 +389,12 @@ class FastDepotDownloader(
                             emaSpeed = if (emaSpeed <= 0.0) instantBps else emaSpeed * 0.65 + instantBps * 0.35
                             lastSampleNs = nowNs
                             lastSampleBytes = nowSessionBytes
+
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastHostStatsLogMs >= HOST_STATS_LOG_INTERVAL_MS) {
+                                lastHostStatsLogMs = nowMs
+                                AppLog.i(TAG, "Live CDN stats: ${cdnPool.formatHostStatsSummary()}")
+                            }
 
                             val done = totalCompletedBytes.get().coerceAtMost(totalUncompressedBytes)
                             val frac =
@@ -405,29 +424,12 @@ class FastDepotDownloader(
                         currentDepotId.set(resolvedDepot.depotId)
 
                         val (smallFiles, largeFiles) = filePlans.partition { (_, plan) -> plan.neededChunks.size <= 3 }
+                        val sortedLargeFiles = largeFiles.sortedByDescending { (fileData, _) -> fileData.totalSize }
+                        val sortedSmallFiles = smallFiles.sortedByDescending { (fileData, _) -> fileData.totalSize }
 
-                        if (smallFiles.isNotEmpty()) {
-                            downloadSmallFilesBatch(
-                                appId = request.appId,
-                                depotId = resolvedDepot.depotId,
-                                depotKey = resolvedDepot.depotKey,
-                                orderedWriter = orderedWriter,
-                                files = smallFiles,
-                                cdnPool = cdnPool,
-                                byteBudget = byteBudget,
-                                fetchConcurrency = fetchConcurrency,
-                                decryptConcurrency = decryptConcurrency,
-                                openFileWriters = openFileWriters,
-                                onFileStarted = { currentFileName.set(it) },
-                                onChunkWritten = { flushed, received ->
-                                    if (flushed > 0L) totalCompletedBytes.addAndGet(flushed)
-                                    sessionDownloadedBytes.addAndGet(received)
-                                },
-                                onHostUsed = { host -> lastHostRef.set(host) },
-                            )
-                        }
-
-                        for ((fileData, plan) in largeFiles) {
+                        // Download large files first (and larger small files before tiny <4 KB XML/script files)
+                        // so TCP keep-alive connections and >=64 KiB CDN EWMA rankings warm up immediately.
+                        for ((fileData, plan) in sortedLargeFiles) {
                             ensureActive()
                             val rel = plan.relativePath
                             currentFileName.set(rel)
@@ -467,6 +469,27 @@ class FastDepotDownloader(
                                     openFileWriters.remove(seqWriter)
                                 }
                             }
+                        }
+
+                        if (sortedSmallFiles.isNotEmpty()) {
+                            downloadSmallFilesBatch(
+                                appId = request.appId,
+                                depotId = resolvedDepot.depotId,
+                                depotKey = resolvedDepot.depotKey,
+                                orderedWriter = orderedWriter,
+                                files = sortedSmallFiles,
+                                cdnPool = cdnPool,
+                                byteBudget = byteBudget,
+                                fetchConcurrency = fetchConcurrency,
+                                decryptConcurrency = decryptConcurrency,
+                                openFileWriters = openFileWriters,
+                                onFileStarted = { currentFileName.set(it) },
+                                onChunkWritten = { flushed, received ->
+                                    if (flushed > 0L) totalCompletedBytes.addAndGet(flushed)
+                                    sessionDownloadedBytes.addAndGet(received)
+                                },
+                                onHostUsed = { host -> lastHostRef.set(host) },
+                            )
                         }
 
                         orderedWriter.flushCheckpoint()
@@ -518,6 +541,11 @@ class FastDepotDownloader(
         onHostUsed: (String) -> Unit,
     ) = coroutineScope {
         val fileChannel = Channel<Pair<FileData, FileResumePlan>>(capacity = fetchConcurrency * 2)
+        val writeChannel =
+            Channel<ReadySmallFile>(
+                capacity = fetchConcurrency * 2,
+                onUndeliveredElement = { it.lease.release() },
+            )
         val producer =
             launch(Dispatchers.IO) {
                 try {
@@ -530,6 +558,26 @@ class FastDepotDownloader(
                 }
             }
 
+        val diskWriterCount = minOf(SMALL_FILE_DISK_WRITERS, files.size.coerceAtLeast(1))
+        val diskWriters =
+            List(diskWriterCount) {
+                async(Dispatchers.IO) {
+                    for (ready in writeChannel) {
+                        try {
+                            ensureActive()
+                            orderedWriter.writeSingleChunkFile(
+                                relativePath = ready.relativePath,
+                                data = ready.data,
+                                executable = ready.executable,
+                            )
+                            onChunkWritten(ready.data.size.toLong(), ready.data.size.toLong())
+                        } finally {
+                            ready.lease.release()
+                        }
+                    }
+                }
+            }
+
         val workerCount = minOf(fetchConcurrency, files.size.coerceAtLeast(1))
         val decryptSem = kotlinx.coroutines.sync.Semaphore(decryptConcurrency)
         val workers =
@@ -538,12 +586,51 @@ class FastDepotDownloader(
                     for ((fileData, plan) in fileChannel) {
                         ensureActive()
                         onFileStarted(plan.relativePath)
+                        val executable = fileData.flags.contains(EDepotFileFlag.Executable)
+                        val isSingleNewChunk =
+                            plan.startingOffset == 0L &&
+                                plan.neededChunks.size == 1 &&
+                                plan.neededChunks[0].offset == 0L &&
+                                plan.neededChunks[0].uncompressedLength.toLong() == fileData.totalSize
+
+                        if (isSingleNewChunk) {
+                            val chunk = plan.neededChunks[0]
+                            val lease = byteBudget.acquire(reserveBytesFor(chunk)) { false }
+                            var leaseTransferred = false
+                            try {
+                                val (encrypted, host) = downloadChunkWithRetries(appId, depotId, chunk, cdnPool)
+                                onHostUsed(host)
+                                val decrypted =
+                                    decryptSem.acquire().let {
+                                        try {
+                                            FastChunkCrypto.decryptAndDecompress(chunk, encrypted, depotKey)
+                                        } finally {
+                                            decryptSem.release()
+                                        }
+                                    }
+                                writeChannel.send(
+                                    ReadySmallFile(
+                                        relativePath = plan.relativePath,
+                                        data = decrypted,
+                                        executable = executable,
+                                        lease = lease,
+                                    ),
+                                )
+                                leaseTransferred = true
+                            } finally {
+                                if (!leaseTransferred) {
+                                    lease.release()
+                                }
+                            }
+                            continue
+                        }
+
                         val seqWriter =
                             orderedWriter.openFileWriter(
                                 relativePath = plan.relativePath,
                                 startingOffset = plan.startingOffset,
                                 expectedTotalSize = fileData.totalSize,
-                                executable = fileData.flags.contains(EDepotFileFlag.Executable),
+                                executable = executable,
                             )
                         synchronized(openFileWriters) { openFileWriters += seqWriter }
                         try {
@@ -583,8 +670,19 @@ class FastDepotDownloader(
                     }
                 }
             }
-        producer.join()
-        workers.awaitAll()
+
+        try {
+            producer.join()
+            workers.awaitAll()
+            writeChannel.close()
+            diskWriters.awaitAll()
+        } finally {
+            writeChannel.close()
+            while (true) {
+                val leftover = writeChannel.tryReceive().getOrNull() ?: break
+                leftover.lease.release()
+            }
+        }
     }
 
     private suspend fun downloadSingleFilePipeline(
@@ -1007,11 +1105,13 @@ class FastDepotDownloader(
     ): HttpBytesResponse {
         val url = SteamCdnPool.buildCommandUrl(server, command, token, cdnPool.proxyServer)
         val req =
-            Request
-                .Builder()
-                .url(url)
-                .get()
-                .build()
+            SteamCdnPool
+                .applyCdnHeaders(
+                    Request
+                        .Builder()
+                        .url(url)
+                        .get(),
+                ).build()
         return cdnPool.fetchBytes(req, onCallCreated = onCallCreated)
     }
 

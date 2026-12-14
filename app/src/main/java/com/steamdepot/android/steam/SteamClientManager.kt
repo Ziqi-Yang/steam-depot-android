@@ -75,8 +75,9 @@ class SteamClientManager(
 
     /**
      * High-throughput OkHttpClient dedicated to Steam CDN depot downloads:
-     * raises per-host limit from OkHttp's default 5 -> 32, expands keep-alive connection pool
-     * to 48 sockets, and uses tight stall timeouts so slow CDN edges fail over fast.
+     * raises per-host limit from OkHttp's default 5 -> 32 (critical for Mainland China's 3-host
+     * HTTP/1.1 pools), expands keep-alive connection pool to 64 sockets, and uses tight stall
+     * timeouts so slow CDN edges fail over fast.
      */
     val downloadHttpClient: OkHttpClient =
         OkHttpClient
@@ -84,9 +85,9 @@ class SteamClientManager(
             .dispatcher(
                 Dispatcher().apply {
                     maxRequests = 128
-                    maxRequestsPerHost = 16
+                    maxRequestsPerHost = 32
                 },
-            ).connectionPool(ConnectionPool(48, 5, TimeUnit.MINUTES))
+            ).connectionPool(ConnectionPool(64, 5, TimeUnit.MINUTES))
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)

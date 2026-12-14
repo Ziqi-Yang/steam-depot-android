@@ -107,6 +107,8 @@ class SteamCdnPool(
         private const val TAG = "SteamCdnPool"
         internal const val CACHE_VERSION = 2
         const val PER_HOST_CAP = 8
+        const val PER_HOST_CAP_SMALL_POOL = 16
+        const val CDN_USER_AGENT = "Valve/Steam HTTP Client 1.0"
         private const val PROBE_CACHE_TTL_MS = 30L * 60L * 1000L
         private const val PROBE_RANGE_BYTES = 262_144 // 256 KiB
         private const val PROBE_CANDIDATE_COUNT = 24
@@ -117,6 +119,9 @@ class SteamCdnPool(
         private const val HOST_COOLDOWN_MS = 60_000L
         private const val AUTH_TOKEN_EXPIRY_SKEW_MS = 60_000L
         internal const val DEFAULT_AUTH_TOKEN_TTL_MS = 10L * 60L * 1000L
+        private const val MIN_BANDWIDTH_SAMPLE_BYTES = 64 * 1024
+        private const val SMALL_POOL_HOST_THRESHOLD = 4
+        private const val SMALL_POOL_WIDEN_TOP_BPS = 3.0 * 1024.0 * 1024.0
         private const val MAX_CONSECUTIVE_ERRORS = 2
         private const val MAX_CONSECUTIVE_SLOW_CHUNKS = 2
         private const val SLOW_CHUNK_ELAPSED_MS = 5_000L
@@ -128,6 +133,11 @@ class SteamCdnPool(
         private val OTHER_CELLS = intArrayOf(33, 32, 108, 52, 31, 1, 4, 5, 14, 15, 25, 38, 50, 63, 64, 66, 92, 116)
         private const val WIDEN_TARGET_NEW_HOSTS = 12
         private const val WIDEN_MAX_PER_CELL = 4
+
+        fun applyCdnHeaders(builder: Request.Builder): Request.Builder =
+            builder
+                .header("User-Agent", CDN_USER_AGENT)
+                .header("Accept-Encoding", "identity")
 
         private val json =
             Json {
@@ -280,12 +290,13 @@ class SteamCdnPool(
         appId: Int,
         depotId: Int,
         sampleChunkIdHex: String,
+        allowSmallPoolBenchmark: Boolean = true,
     ) {
         val snapshot = pool
-        if (snapshot.size <= 1) return
+        if (snapshot.isEmpty()) return
         val fastCached =
             snapshot.count { it.probed && it.ewmaBytesPerSec >= FAST_TIER_MIN_BPS && System.currentTimeMillis() >= it.cooldownUntilMs }
-        if (fastCached >= minOf(3, snapshot.size) && badHostsMarked.isEmpty()) {
+        if (fastCached >= minOf(3, snapshot.size) && badHostsMarked.isEmpty() && snapshot.size > SMALL_POOL_HOST_THRESHOLD) {
             return
         }
 
@@ -293,10 +304,15 @@ class SteamCdnPool(
         AppLog.i(TAG, "Probing ${candidates.size} Steam CDN hosts for fastest throughput...")
         probeHostBatch(candidates, appId, depotId, sampleChunkIdHex)
 
-        // If the assigned cell yielded fewer than 2 fast hosts, widen once to neighbouring cells
+        // If the assigned cell yielded fewer than 2 fast hosts — OR returned a tiny pool (e.g.
+        // Mainland China's 3-host HTTP pool) whose initial probe is below 3 MiB/s — widen once to
+        // nearby East Asia / global cells and benchmark them too so whichever is truly fastest wins.
         val now = System.currentTimeMillis()
         val fastCount = pool.count { it.probed && it.ewmaBytesPerSec >= FAST_TIER_MIN_BPS && now >= it.cooldownUntilMs }
-        if (fastCount < 2) {
+        val topBps = pool.filter { now >= it.cooldownUntilMs }.maxOfOrNull { it.ewmaBytesPerSec } ?: 0.0
+        val shouldBenchmarkNearby =
+            allowSmallPoolBenchmark && snapshot.size <= SMALL_POOL_HOST_THRESHOLD && topBps < SMALL_POOL_WIDEN_TOP_BPS
+        if (fastCount < 2 || shouldBenchmarkNearby) {
             val added = widenFromOtherCells()
             if (added.isNotEmpty()) {
                 probeHostBatch(added, appId, depotId, sampleChunkIdHex)
@@ -306,14 +322,19 @@ class SteamCdnPool(
         resortPoolByThroughput()
         persistProbeCache()
 
-        val summary =
-            pool
-                .take(4)
-                .joinToString(", ") {
-                    val mbps = it.ewmaBytesPerSec / (1024.0 * 1024.0)
-                    "${it.hostKey}=%.1fMB/s".format(mbps)
-                }
-        AppLog.i(TAG, "Top probed CDN hosts: $summary")
+        AppLog.i(TAG, "Top probed CDN hosts: ${formatHostStatsSummary(limit = 5)}")
+    }
+
+    fun formatHostStatsSummary(limit: Int = 4): String {
+        val now = System.currentTimeMillis()
+        return pool
+            .sortedByDescending { if (now >= it.cooldownUntilMs) it.ewmaBytesPerSec else -1.0 }
+            .take(limit)
+            .joinToString(", ") { entry ->
+                val mbps = entry.ewmaBytesPerSec / (1024.0 * 1024.0)
+                val coolTag = if (now < entry.cooldownUntilMs) ",cd" else ""
+                "${entry.hostKey}=%.1fMB/s(in=${entry.inFlight.get()}$coolTag)".format(mbps)
+            }
     }
 
     /**
@@ -395,7 +416,16 @@ class SteamCdnPool(
                 ranked.take(minOf(MAX_FAST_TIER_HOSTS, ranked.size))
             }
 
-        val underCap = fastTier.filter { it.inFlight.get() < PER_HOST_CAP }
+        // Scale per-host concurrency cap up to 16 when operating on a tiny (<=4 host) HTTP/1.1
+        // pool (such as Mainland China's 3-host pool) or when only 1-2 fast hosts remain.
+        val perHostCap =
+            if (snapshot.size <= SMALL_POOL_HOST_THRESHOLD || fastTier.size <= 2) {
+                PER_HOST_CAP_SMALL_POOL
+            } else {
+                PER_HOST_CAP
+            }
+
+        val underCap = fastTier.filter { it.inFlight.get() < perHostCap }
         if (underCap.isNotEmpty()) {
             if (topBps > 0.0) {
                 return underCap.maxBy { it.ewmaBytesPerSec / (it.inFlight.get() + 1).toDouble() }
@@ -406,11 +436,11 @@ class SteamCdnPool(
             return leastLoaded[Math.floorMod(step, leastLoaded.size)]
         }
 
-        // All fast-tier hosts are at PER_HOST_CAP: check if another decent healthy host has spare room
+        // All fast-tier hosts are at perHostCap: check if another decent healthy host has spare room
         if (topBps > 0.0) {
             val overflow =
                 ranked
-                    .filter { it.inFlight.get() < PER_HOST_CAP && it.ewmaBytesPerSec >= topBps * 0.15 }
+                    .filter { it.inFlight.get() < perHostCap && it.ewmaBytesPerSec >= topBps * 0.15 }
                     .maxByOrNull { it.ewmaBytesPerSec / (it.inFlight.get() + 1).toDouble() }
             if (overflow != null) {
                 return overflow
@@ -427,14 +457,20 @@ class SteamCdnPool(
         elapsedMs: Long,
     ) {
         val entry = pool.firstOrNull { it.hostKey == hostKey } ?: return
-        val instantBps = (bytes.toDouble() * 1000.0) / elapsedMs.coerceAtLeast(1L).toDouble()
         entry.consecutiveErrors = 0
         entry.cooldownUntilMs = 0L
         entry.probed = true
 
+        // Chunks < 64 KiB are RTT-bound rather than bandwidth-bound; updating bandwidth EWMA on
+        // 200-byte XML/script files artificially crushes host scores and evicts healthy China CDNs.
+        if (bytes < MIN_BANDWIDTH_SAMPLE_BYTES && entry.ewmaBytesPerSec > 0.0) {
+            return
+        }
+
+        val instantBps = (bytes.toDouble() * 1000.0) / elapsedMs.coerceAtLeast(1L).toDouble()
         val topPoolBps = pool.maxOfOrNull { it.ewmaBytesPerSec } ?: 0.0
         val isSlowChunk =
-            bytes >= 64 * 1024 &&
+            bytes >= MIN_BANDWIDTH_SAMPLE_BYTES &&
                 (
                     elapsedMs >= SLOW_CHUNK_ELAPSED_MS ||
                         (topPoolBps >= SLOW_CHUNK_POOL_TOP_FLOOR_BPS && instantBps < SLOW_CHUNK_MIN_BPS)
@@ -698,12 +734,13 @@ class SteamCdnPool(
     ): HttpBytesResponse {
         val url = buildCommandUrl(server, command, token, proxyServer)
         val req =
-            Request
-                .Builder()
-                .url(url)
-                .header("Range", "bytes=0-${PROBE_RANGE_BYTES - 1}")
-                .get()
-                .build()
+            applyCdnHeaders(
+                Request
+                    .Builder()
+                    .url(url)
+                    .header("Range", "bytes=0-${PROBE_RANGE_BYTES - 1}")
+                    .get(),
+            ).build()
         return fetchBytes(req, client = probeClient)
     }
 

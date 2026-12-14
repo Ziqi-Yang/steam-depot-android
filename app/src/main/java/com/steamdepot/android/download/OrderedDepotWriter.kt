@@ -7,8 +7,13 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.Closeable
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.util.TreeMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 @Serializable
@@ -49,8 +54,12 @@ class OrderedDepotWriter(
         const val DEFAULT_MAX_REORDER_BYTES = 48L * 1024L * 1024L
         private const val COALESCE_WRITE_BYTES = 4 * 1024 * 1024 // 4 MiB per sequential flush batch
         private const val CHECKPOINT_FLUSH_INTERVAL_BYTES = 16L * 1024L * 1024L
-        private const val CHECKPOINT_FLUSH_INTERVAL_MS = 2_000L
-        private const val CHECKPOINT_FLUSH_FILE_BATCH = 200
+        private const val CHECKPOINT_FLUSH_INTERVAL_MS = 5_000L
+
+        private val asyncCheckpointExecutor =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "DepotCheckpointWriter").apply { isDaemon = true }
+            }
 
         private val json =
             Json {
@@ -102,12 +111,13 @@ class OrderedDepotWriter(
     private val checkpointWriteLock = Any()
     private val completedFiles = LinkedHashSet<String>()
     private val partialOffsets = LinkedHashMap<String, Long>()
+    private val createdDirs = ConcurrentHashMap.newKeySet<String>()
     private val bufferedBytes = AtomicLong(0L)
     private val bytesSinceLastCheckpoint = AtomicLong(0L)
-    private val filesSinceLastCheckpoint =
-        java.util.concurrent.atomic
-            .AtomicInteger(0)
+    private val checkpointDirty = AtomicBoolean(false)
+    private val checkpointFlushing = AtomicBoolean(false)
     private val lastCheckpointFlushMs = AtomicLong(0L)
+    internal val checkpointSaveCount = AtomicInteger(0)
 
     init {
         loadCheckpoint()
@@ -214,7 +224,7 @@ class OrderedDepotWriter(
         executable: Boolean,
     ): SequentialFileWriter {
         val targetFile = resolveTargetFile(relativePath)
-        targetFile.parentFile?.mkdirs()
+        ensureParentDir(targetFile)
         return SequentialFileWriter(
             relativePath = relativePath,
             targetFile = targetFile,
@@ -224,12 +234,32 @@ class OrderedDepotWriter(
         )
     }
 
+    /**
+     * Fast direct write path for brand-new single-chunk files (avoids RandomAccessFile length/seek,
+     * TreeMap allocation, and per-file FUSE canonicalFile/mkdirs syscalls on 40k+ small-file depots).
+     */
+    fun writeSingleChunkFile(
+        relativePath: String,
+        data: ByteArray,
+        executable: Boolean,
+    ) {
+        val targetFile = resolveTargetFile(relativePath)
+        ensureParentDir(targetFile)
+        FileOutputStream(targetFile).use { fos ->
+            fos.write(data)
+        }
+        if (executable) {
+            runCatching { targetFile.setExecutable(true) }
+        }
+        markFileCompleted(relativePath)
+    }
+
     fun createEmptyFile(
         relativePath: String,
         executable: Boolean,
     ) {
         val targetFile = resolveTargetFile(relativePath)
-        targetFile.parentFile?.mkdirs()
+        ensureParentDir(targetFile)
         if (!targetFile.exists()) {
             targetFile.createNewFile()
         } else if (targetFile.length() > 0L) {
@@ -249,21 +279,15 @@ class OrderedDepotWriter(
             completedFiles.add(relativePath)
             partialOffsets.remove(relativePath)
         }
+        checkpointDirty.set(true)
         if (flushImmediately) {
             saveCheckpoint()
         } else {
-            val now = System.currentTimeMillis()
-            if (now - lastCheckpointFlushMs.get() >= CHECKPOINT_FLUSH_INTERVAL_MS) {
-                filesSinceLastCheckpoint.set(0)
-                saveCheckpoint()
-            } else {
-                filesSinceLastCheckpoint.incrementAndGet()
-            }
+            maybeScheduleAsyncCheckpoint(forceNow = false)
         }
     }
 
     fun flushCheckpoint() {
-        filesSinceLastCheckpoint.set(0)
         bytesSinceLastCheckpoint.set(0L)
         saveCheckpoint()
     }
@@ -293,15 +317,64 @@ class OrderedDepotWriter(
 
     private fun resolveTargetFile(relativePath: String): File {
         val sanitized = relativePath.replace('\\', '/').trimStart('/')
+        if (sanitized.isEmpty() || sanitized.indexOf('\u0000') >= 0) {
+            throw SecurityException("Invalid manifest file path: $relativePath")
+        }
+        var needsCanonicalCheck = false
+        var start = 0
+        while (start <= sanitized.length) {
+            val slash = sanitized.indexOf('/', start)
+            val end = if (slash < 0) sanitized.length else slash
+            val segLen = end - start
+            if (
+                (segLen == 2 && sanitized[start] == '.' && sanitized[start + 1] == '.') ||
+                (segLen == 1 && sanitized[start] == '.')
+            ) {
+                needsCanonicalCheck = true
+                break
+            }
+            if (slash < 0) break
+            start = slash + 1
+        }
         val candidate = File(installDir, sanitized)
-        val canonicalCandidate = candidate.canonicalFile
-        if (
-            canonicalCandidate.path != canonicalInstallDir.path &&
-            !canonicalCandidate.path.startsWith(canonicalInstallDir.path + File.separator)
-        ) {
-            throw SecurityException("Manifest file escapes install directory: $relativePath")
+        if (needsCanonicalCheck) {
+            val canonicalCandidate = candidate.canonicalFile
+            if (
+                canonicalCandidate.path != canonicalInstallDir.path &&
+                !canonicalCandidate.path.startsWith(canonicalInstallDir.path + File.separator)
+            ) {
+                throw SecurityException("Manifest file escapes install directory: $relativePath")
+            }
         }
         return candidate
+    }
+
+    private fun ensureParentDir(targetFile: File) {
+        val parent = targetFile.parentFile ?: return
+        val path = parent.path
+        if (createdDirs.add(path) && !parent.isDirectory) {
+            parent.mkdirs()
+        }
+    }
+
+    private fun maybeScheduleAsyncCheckpoint(forceNow: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!forceNow && now - lastCheckpointFlushMs.get() < CHECKPOINT_FLUSH_INTERVAL_MS) {
+            return
+        }
+        if (!checkpointFlushing.compareAndSet(false, true)) {
+            return
+        }
+        lastCheckpointFlushMs.set(now)
+        asyncCheckpointExecutor.execute {
+            try {
+                if (checkpointDirty.get()) {
+                    saveCheckpoint()
+                }
+            } finally {
+                checkpointFlushing.set(false)
+            }
+        }
     }
 
     /**
@@ -392,6 +465,7 @@ class OrderedDepotWriter(
         synchronized(checkpointWriteLock) {
             val snapshot =
                 synchronized(checkpointLock) {
+                    checkpointDirty.set(false)
                     DepotResumeCheckpoint(
                         depotId = depotId,
                         manifestId = manifestId,
@@ -409,7 +483,9 @@ class OrderedDepotWriter(
                     checkpointFile.writeText(encoded)
                     tmp.delete()
                 }
+                checkpointSaveCount.incrementAndGet()
             }.onFailure { error ->
+                checkpointDirty.set(true)
                 AppLog.w(TAG, "Failed to persist resume checkpoint", error)
             }
         }
@@ -475,10 +551,11 @@ class OrderedDepotWriter(
             }
             if (flushedBytes > 0L) {
                 updatePartialOffset(relativePath, writtenOffset)
+                checkpointDirty.set(true)
                 val accumulated = bytesSinceLastCheckpoint.addAndGet(flushedBytes)
                 if (accumulated >= CHECKPOINT_FLUSH_INTERVAL_BYTES) {
                     bytesSinceLastCheckpoint.set(0L)
-                    saveCheckpoint()
+                    maybeScheduleAsyncCheckpoint(forceNow = true)
                 }
             }
             return flushedBytes

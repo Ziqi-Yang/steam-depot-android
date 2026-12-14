@@ -6,6 +6,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -198,5 +199,78 @@ class SteamCdnPoolTest {
             listOf("xz.pphimalayanrt.com", "st.dl.eccdnx.com", "dl.steam.clngaa.com"),
             filtered.map { it.host },
         )
+    }
+
+    @Test
+    fun `small chunks under 64 KiB do not poison EWMA or evict Mainland China hosts`() {
+        val pool = SteamCdnPool(httpClient = OkHttpClient(), probeCacheFile = File(tempFolder.root, "cdn_cn.json"))
+        val servers =
+            listOf(
+                fakeServer("xz.pphimalayanrt.com", Server.ConnectionProtocol.HTTP, 80, type = "CDN"),
+                fakeServer("st.dl.eccdnx.com", Server.ConnectionProtocol.HTTP, 80, type = "CDN"),
+                fakeServer("dl.steam.clngaa.com", Server.ConnectionProtocol.HTTP, 80, type = "CDN"),
+            )
+        pool.initializeServers(servers)
+
+        // Initial probe/large-chunk measurements across all 3 Mainland China hosts
+        pool.recordSuccess("xz.pphimalayanrt.com", bytes = 6_000_000, elapsedMs = 1000)
+        pool.recordSuccess("st.dl.eccdnx.com", bytes = 5_000_000, elapsedMs = 1000)
+        pool.recordSuccess("dl.steam.clngaa.com", bytes = 4_000_000, elapsedMs = 1000)
+
+        // Bombard two hosts with tiny 200-byte XML chunks (~4.4 KB/s apparent speed)
+        repeat(50) {
+            pool.recordSuccess("st.dl.eccdnx.com", bytes = 200, elapsedMs = 45)
+            pool.recordSuccess("dl.steam.clngaa.com", bytes = 500, elapsedMs = 50)
+        }
+
+        // All 3 China hosts must remain in the active fast tier (none evicted!)
+        val leases = List(24) { pool.acquireServer() }
+        val countsByHost = leases.groupingBy { it.hostKey }.eachCount()
+        assertTrue("xz.pphimalayanrt.com must be used", (countsByHost["xz.pphimalayanrt.com"] ?: 0) >= 6)
+        assertTrue("st.dl.eccdnx.com must not be evicted by tiny chunks", (countsByHost["st.dl.eccdnx.com"] ?: 0) >= 6)
+        assertTrue("dl.steam.clngaa.com must not be evicted by tiny chunks", (countsByHost["dl.steam.clngaa.com"] ?: 0) >= 5)
+        leases.forEach { it.release() }
+    }
+
+    @Test
+    fun `adaptive per-host cap scales up to PER_HOST_CAP_SMALL_POOL on 3-host China pool`() {
+        val pool = SteamCdnPool(httpClient = OkHttpClient(), probeCacheFile = File(tempFolder.root, "cdn_small.json"))
+        val servers =
+            listOf(
+                fakeServer("xz.pphimalayanrt.com", Server.ConnectionProtocol.HTTP, 80, type = "CDN"),
+                fakeServer("st.dl.eccdnx.com", Server.ConnectionProtocol.HTTP, 80, type = "CDN"),
+                fakeServer("dl.steam.clngaa.com", Server.ConnectionProtocol.HTTP, 80, type = "CDN"),
+            )
+        pool.initializeServers(servers)
+        pool.recordSuccess("xz.pphimalayanrt.com", bytes = 12_000_000, elapsedMs = 1000)
+        pool.recordSuccess("st.dl.eccdnx.com", bytes = 9_000_000, elapsedMs = 1000)
+        pool.recordSuccess("dl.steam.clngaa.com", bytes = 6_000_000, elapsedMs = 1000)
+
+        val leases = List(32) { pool.acquireServer() }
+        val countsByHost = leases.groupingBy { it.hostKey }.eachCount()
+        val topCount = countsByHost["xz.pphimalayanrt.com"] ?: 0
+        assertTrue(
+            "Fastest host in 3-host pool should scale past PER_HOST_CAP=8 (got $topCount)",
+            topCount > SteamCdnPool.PER_HOST_CAP,
+        )
+        assertTrue(
+            "Per-host count must stay <= PER_HOST_CAP_SMALL_POOL (got $topCount)",
+            topCount <= SteamCdnPool.PER_HOST_CAP_SMALL_POOL,
+        )
+        leases.forEach { it.release() }
+    }
+
+    @Test
+    fun `applyCdnHeaders attaches Steam User-Agent and identity Accept-Encoding`() {
+        val req =
+            SteamCdnPool
+                .applyCdnHeaders(
+                    Request
+                        .Builder()
+                        .url("http://xz.pphimalayanrt.com/depot/108603/chunk/abcd")
+                        .get(),
+                ).build()
+        assertEquals(SteamCdnPool.CDN_USER_AGENT, req.header("User-Agent"))
+        assertEquals("identity", req.header("Accept-Encoding"))
     }
 }

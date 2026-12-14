@@ -335,6 +335,9 @@ fun SteamDepotRoot(container: AppContainer) {
                         onSetAutoSnapshot = { enabled ->
                             scope.launch { container.storageManager.setAutoSnapshotBeforeSync(enabled) }
                         },
+                        onSetDownloadRegionCellId = { cellId ->
+                            scope.launch { container.storageManager.setDownloadRegionCellId(cellId) }
+                        },
                         onResetCdnCache = {
                             container.storageManager.resetCdnProbeCache()
                         },

@@ -742,6 +742,7 @@ class DepotDownloadService : Service() {
             downloader.download(
                 request = request,
                 maxConcurrentDownloads = settings.maxConcurrentDownloads,
+                overrideCellId = settings.downloadRegionCellId,
             ) { snap ->
                 if (pendingStopAction.get() != null) return@download
                 coordinator.updateActive { current ->
