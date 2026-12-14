@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -50,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -105,6 +107,7 @@ fun GameDetailScreen(
     onRequestPushReview: () -> Unit,
     onConfirmPush: () -> Unit,
     onDismissPush: () -> Unit,
+    onDeleteLocalSaves: (relativePaths: List<String>, createBackup: Boolean) -> Unit,
     onRestoreSnapshot: (SaveSnapshot) -> Unit,
     onDeleteSnapshot: (SaveSnapshot) -> Unit,
     onRefreshCloud: () -> Unit,
@@ -114,6 +117,7 @@ fun GameDetailScreen(
     var activeTab by rememberSaveable { mutableIntStateOf(0) }
     var showPermissionGate by rememberSaveable { mutableStateOf(false) }
     var showInstallDirPicker by rememberSaveable { mutableStateOf(false) }
+    var pendingDeleteEntries by remember { mutableStateOf<List<CloudSyncEntry>?>(null) }
 
     val folderPicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -427,6 +431,13 @@ fun GameDetailScreen(
                         state = state,
                         onPickFolder = { folderPicker.launch(null) },
                         onResetFolder = onResetSaveFolder,
+                        onRequestDeleteEntry = { entry -> pendingDeleteEntries = listOf(entry) },
+                        onRequestDeleteAllLocal = {
+                            val localEntries = state.cloudEntries.filter { it.localSizeBytes != null }
+                            if (localEntries.isNotEmpty()) {
+                                pendingDeleteEntries = localEntries
+                            }
+                        },
                         onRefresh = onRefreshCloud,
                     )
                 }
@@ -449,6 +460,20 @@ fun GameDetailScreen(
             autoSnapshotEnabled = state.autoSnapshotEnabled,
             onConfirm = onConfirmPush,
             onDismiss = onDismissPush,
+        )
+    }
+
+    val deleteTargets = pendingDeleteEntries
+    if (deleteTargets != null) {
+        DeleteLocalSavesDialog(
+            entries = deleteTargets,
+            defaultBackupEnabled = state.autoSnapshotEnabled,
+            onConfirm = { backupFirst ->
+                val paths = deleteTargets.map { it.relativePath }
+                pendingDeleteEntries = null
+                onDeleteLocalSaves(paths, backupFirst)
+            },
+            onDismiss = { pendingDeleteEntries = null },
         )
     }
 
@@ -872,9 +897,12 @@ private fun CloudSavesTabContent(
     state: GameDetailUiState,
     onPickFolder: () -> Unit,
     onResetFolder: () -> Unit,
+    onRequestDeleteEntry: (CloudSyncEntry) -> Unit,
+    onRequestDeleteAllLocal: () -> Unit,
     onRefresh: () -> Unit,
 ) {
     val palette = LocalMaritimePalette.current
+    val localCount = state.cloudEntries.count { it.localSizeBytes != null }
     val cloudPrefix =
         state.cloudEntries
             .firstOrNull { it.pathPrefix.isNotBlank() }
@@ -965,6 +993,35 @@ private fun CloudSavesTabContent(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (localCount > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    Row(
+                        modifier =
+                            Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.dangerSoft)
+                                .clickable(enabled = state.cloudOperationLabel == null, onClick = onRequestDeleteAllLocal)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete all local saves",
+                            tint = palette.danger,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "Clear Local ($localCount)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.danger,
+                        )
+                    }
+                }
+            }
         }
 
         if (state.isLoadingCloud) {
@@ -998,7 +1055,11 @@ private fun CloudSavesTabContent(
             BorderedContainer {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     state.cloudEntries.forEachIndexed { index, entry ->
-                        CloudFileRow(entry = entry)
+                        CloudFileRow(
+                            entry = entry,
+                            deleteEnabled = state.cloudOperationLabel == null,
+                            onDeleteLocal = { onRequestDeleteEntry(entry) },
+                        )
                         if (index < state.cloudEntries.lastIndex) {
                             HorizontalDivider(color = palette.border)
                         }
@@ -1010,7 +1071,11 @@ private fun CloudSavesTabContent(
 }
 
 @Composable
-private fun CloudFileRow(entry: CloudSyncEntry) {
+private fun CloudFileRow(
+    entry: CloudSyncEntry,
+    deleteEnabled: Boolean,
+    onDeleteLocal: () -> Unit,
+) {
     val palette = LocalMaritimePalette.current
     val (pillLabel, pillFg, pillBg) =
         when (entry.syncState) {
@@ -1024,11 +1089,12 @@ private fun CloudFileRow(entry: CloudSyncEntry) {
     val displaySize = entry.cloudFile?.sizeBytes ?: entry.localSizeBytes ?: 0L
     val displayTime = entry.cloudFile?.timestampMs ?: entry.localModifiedMs ?: 0L
     val displaySha = entry.cloudFile?.sha1Hex ?: entry.localSha1Hex.orEmpty()
+    val hasLocalFile = entry.localSizeBytes != null
 
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(
@@ -1052,9 +1118,118 @@ private fun CloudFileRow(entry: CloudSyncEntry) {
             text = pillLabel,
             textColor = pillFg,
             backgroundColor = pillBg,
-            minWidth = 84.dp,
+            minWidth = 80.dp,
         )
+        if (hasLocalFile) {
+            IconButton(
+                onClick = onDeleteLocal,
+                enabled = deleteEnabled,
+                modifier = Modifier.size(32.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "Delete local ${entry.relativePath}",
+                    tint = palette.muted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
     }
+}
+
+@Composable
+private fun DeleteLocalSavesDialog(
+    entries: List<CloudSyncEntry>,
+    defaultBackupEnabled: Boolean,
+    onConfirm: (backupFirst: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalMaritimePalette.current
+    var backupBeforeDelete by rememberSaveable(entries.size, defaultBackupEnabled) {
+        mutableStateOf(defaultBackupEnabled)
+    }
+    val localOnlyCount = entries.count { it.syncState == SaveSyncState.LOCAL_ONLY }
+    val single = entries.singleOrNull()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text =
+                    if (single != null) {
+                        "Delete local save file?"
+                    } else {
+                        "Delete ${entries.size} local save files?"
+                    },
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (single != null) {
+                    Text(
+                        text = single.relativePath,
+                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                }
+                Text(
+                    text = "Only local file(s) on this device will be removed. Your Steam Cloud saves will not be affected.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.muted,
+                )
+                if (localOnlyCount > 0) {
+                    Text(
+                        text =
+                            if (localOnlyCount == 1 && single != null) {
+                                "Warning: This file only exists locally and has not been pushed to Steam Cloud."
+                            } else {
+                                "Warning: $localOnlyCount of these file(s) exist only locally and are not in Steam Cloud."
+                            },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.warning,
+                    )
+                }
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.surface)
+                            .clickable { backupBeforeDelete = !backupBeforeDelete }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = backupBeforeDelete,
+                        onCheckedChange = { backupBeforeDelete = it },
+                    )
+                    Text(
+                        text = "Save a zip backup before deleting",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(backupBeforeDelete) },
+                colors =
+                    ButtonDefaults.buttonColors(
+                        containerColor = palette.danger,
+                        contentColor = androidx.compose.ui.graphics.Color.White,
+                    ),
+            ) {
+                Text("Delete Local")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable

@@ -67,12 +67,14 @@ fun SettingsScreen(
     onSetMaxDownloads: (Int) -> Unit,
     onSetVerifyDownloads: (Boolean) -> Unit,
     onSetAutoSnapshot: (Boolean) -> Unit,
+    onResetCdnCache: () -> Unit,
     onClearLogs: () -> Unit,
 ) {
     val palette = LocalMaritimePalette.current
     val context = LocalContext.current
     var showLogs by rememberSaveable { mutableStateOf(false) }
     var showDirectoryPicker by rememberSaveable { mutableStateOf(false) }
+    var cdnResetFeedback by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier =
@@ -251,10 +253,10 @@ fun SettingsScreen(
                                 )
                             }
                             Slider(
-                                value = storageSettings.maxConcurrentDownloads.toFloat(),
+                                value = storageSettings.maxConcurrentDownloads.toFloat().coerceIn(4f, 32f),
                                 onValueChange = { onSetMaxDownloads(it.roundToInt()) },
-                                valueRange = 1f..16f,
-                                steps = 14,
+                                valueRange = 4f..32f,
+                                steps = 27,
                                 colors =
                                     SliderDefaults.colors(
                                         thumbColor = palette.primary,
@@ -283,6 +285,52 @@ fun SettingsScreen(
                             checked = storageSettings.autoSnapshotBeforeSync,
                             onCheckedChange = onSetAutoSnapshot,
                         )
+
+                        HorizontalDivider(color = palette.border)
+
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onResetCdnCache()
+                                        cdnResetFeedback = true
+                                    }.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Steam CDN Speed Cache",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                                Text(
+                                    text =
+                                        if (cdnResetFeedback) {
+                                            "Cleared — next download will re-probe fastest CDN servers."
+                                        } else {
+                                            "Re-probe fastest Steam CDN servers after switching Wi-Fi, 5G, or VPN."
+                                        },
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                                    color = if (cdnResetFeedback) palette.success else palette.muted,
+                                )
+                            }
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surface)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = "Reset",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                            }
+                        }
                     }
                 }
             }

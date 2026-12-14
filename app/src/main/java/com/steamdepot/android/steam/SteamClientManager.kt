@@ -11,6 +11,7 @@ import `in`.dragonbra.javasteam.steam.discovery.ServerRecord
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.License
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.SteamApps
 import `in`.dragonbra.javasteam.steam.handlers.steamcloud.SteamCloud
+import `in`.dragonbra.javasteam.steam.handlers.steamcontent.SteamContent
 import `in`.dragonbra.javasteam.steam.handlers.steamunifiedmessages.SteamUnifiedMessages
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.SteamUser
 import `in`.dragonbra.javasteam.steam.steamclient.SteamClient
@@ -32,6 +33,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.EnumSet
@@ -67,6 +70,26 @@ class SteamClientManager(
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
 
+    /**
+     * High-throughput OkHttpClient dedicated to Steam CDN depot downloads:
+     * raises per-host limit from OkHttp's default 5 -> 32, expands keep-alive connection pool
+     * to 48 sockets, and uses tight stall timeouts so slow CDN edges fail over fast.
+     */
+    val downloadHttpClient: OkHttpClient =
+        OkHttpClient
+            .Builder()
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 128
+                    maxRequestsPerHost = 32
+                },
+            ).connectionPool(ConnectionPool(48, 5, TimeUnit.MINUTES))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+
     private val connectionFactory =
         IConnectionFactory { configuration, protocolTypes ->
             when {
@@ -100,6 +123,7 @@ class SteamClientManager(
     val user: SteamUser = client.getHandler(SteamUser::class.java)!!
     val apps: SteamApps = client.getHandler(SteamApps::class.java)!!
     val cloud: SteamCloud = client.getHandler(SteamCloud::class.java)!!
+    val content: SteamContent = client.getHandler(SteamContent::class.java)!!
     val unifiedMessages: SteamUnifiedMessages = client.getHandler(SteamUnifiedMessages::class.java)!!
     val playerService: Player = unifiedMessages.createService(Player::class.java)
 

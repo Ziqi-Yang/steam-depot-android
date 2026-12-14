@@ -92,6 +92,7 @@ fun SteamDepotRoot(container: AppContainer) {
 
     var hasAllFilesAccess by remember { mutableStateOf(container.storageManager.hasAllFilesAccess()) }
     var resumeTrigger by rememberSaveable { mutableIntStateOf(0) }
+    var startDestination by remember { mutableStateOf<String?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer =
@@ -107,8 +108,23 @@ fun SteamDepotRoot(container: AppContainer) {
     }
 
     LaunchedEffect(Unit) {
+        val hasSession =
+            if (container.sessionStore.hasSavedSessionSync()) {
+                true
+            } else {
+                container.sessionStore.resolveHasSavedSession()
+            }
+        if (hasSession) {
+            container.authManager.resumeSavedSession(silent = true)
+        }
         container.libraryRepository.loadCachedLibrary()
-        container.authManager.resumeSavedSession(silent = true)
+        startDestination = if (hasSession) Routes.LIBRARY else Routes.SIGN_IN
+    }
+
+    val resolvedStartDestination = startDestination
+    if (resolvedStartDestination == null) {
+        Box(modifier = Modifier.fillMaxSize().background(palette.bg))
+        return
     }
 
     LaunchedEffect(authState) {
@@ -167,7 +183,7 @@ fun SteamDepotRoot(container: AppContainer) {
         Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
             NavHost(
                 navController = navController,
-                startDestination = Routes.SIGN_IN,
+                startDestination = resolvedStartDestination,
             ) {
                 composable(Routes.SIGN_IN) {
                     SignInScreen(
@@ -252,6 +268,7 @@ fun SteamDepotRoot(container: AppContainer) {
                         onRequestPushReview = detailVm::requestPushReview,
                         onConfirmPush = detailVm::confirmPushSaves,
                         onDismissPush = detailVm::dismissPushReview,
+                        onDeleteLocalSaves = detailVm::deleteLocalSaves,
                         onRestoreSnapshot = detailVm::restoreSnapshot,
                         onDeleteSnapshot = detailVm::deleteSnapshot,
                         onRefreshCloud = detailVm::refreshCloud,
@@ -310,6 +327,9 @@ fun SteamDepotRoot(container: AppContainer) {
                         },
                         onSetAutoSnapshot = { enabled ->
                             scope.launch { container.storageManager.setAutoSnapshotBeforeSync(enabled) }
+                        },
+                        onResetCdnCache = {
+                            container.storageManager.resetCdnProbeCache()
                         },
                         onClearLogs = { AppLog.clear() },
                     )

@@ -253,6 +253,43 @@ class SteamCloudRepository(
             entries.size
         }
 
+    suspend fun deleteLocalSaves(
+        appId: Int,
+        relativePaths: List<String>,
+        createSnapshotFirst: Boolean,
+    ): Pair<Int, SaveSnapshot?> =
+        withContext(Dispatchers.IO) {
+            if (relativePaths.isEmpty()) return@withContext 0 to null
+            val settings = storageManager.settings.first()
+            val binding = storageManager.saveBindingFor(appId)
+            val fallbackDir = storageManager.defaultSaveDir(appId)
+
+            var snapshot: SaveSnapshot? = null
+            if (createSnapshotFirst) {
+                val existingLocal = storageManager.readLocalFiles(appId, binding, fallbackDir)
+                val subset = existingLocal.filterKeys { it in relativePaths }
+                if (subset.isNotEmpty()) {
+                    snapshot =
+                        backupManager.createSnapshot(
+                            appId = appId,
+                            backupDir = storageManager.backupRootDir(appId),
+                            localFiles = subset,
+                            reason = "pre_delete",
+                            retentionCount = settings.snapshotRetentionCount,
+                        )
+                }
+            }
+
+            var deletedCount = 0
+            for (path in relativePaths) {
+                if (storageManager.deleteLocalFile(path, binding, fallbackDir)) {
+                    deletedCount += 1
+                }
+            }
+            AppLog.i(TAG, "Deleted $deletedCount local save file(s) for AppID $appId")
+            deletedCount to snapshot
+        }
+
     private suspend fun downloadCloudFile(
         appId: Int,
         cloudFile: CloudFileEntry,

@@ -41,6 +41,8 @@ class SteamSessionStore(
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val IV_LENGTH_BYTES = 12
+        private const val HINT_PREFS_NAME = "steam_depot_session_hint"
+        private const val KEY_HAS_SESSION_HINT = "has_saved_session"
         private val KEY_ENCRYPTED_SESSION = stringPreferencesKey("encrypted_session_v1")
 
         private val json =
@@ -49,11 +51,29 @@ class SteamSessionStore(
             }
     }
 
+    private val hintPrefs = context.getSharedPreferences(HINT_PREFS_NAME, Context.MODE_PRIVATE)
+
     val sessionFlow: Flow<SavedSteamSession?> =
         context.sessionDataStore.data.map { prefs ->
             val blob = prefs[KEY_ENCRYPTED_SESSION] ?: return@map null
             decryptSession(blob)
         }
+
+    fun hasSavedSessionSync(): Boolean = hintPrefs.getBoolean(KEY_HAS_SESSION_HINT, false)
+
+    fun clearSessionHintSync() {
+        hintPrefs.edit().putBoolean(KEY_HAS_SESSION_HINT, false).apply()
+    }
+
+    /**
+     * Resolves whether a valid encrypted Steam session exists and syncs the fast synchronous hint
+     * (handles seamless upgrade from installs created before the hint existed).
+     */
+    suspend fun resolveHasSavedSession(): Boolean {
+        val hasSession = loadSession() != null
+        hintPrefs.edit().putBoolean(KEY_HAS_SESSION_HINT, hasSession).apply()
+        return hasSession
+    }
 
     suspend fun loadSession(): SavedSteamSession? = sessionFlow.first()
 
@@ -63,10 +83,12 @@ class SteamSessionStore(
         context.sessionDataStore.edit { prefs ->
             prefs[KEY_ENCRYPTED_SESSION] = encrypted
         }
+        hintPrefs.edit().putBoolean(KEY_HAS_SESSION_HINT, true).apply()
         AppLog.i(TAG, "Saved encrypted session for ${session.username.take(2)}***")
     }
 
     suspend fun clearSession() {
+        clearSessionHintSync()
         context.sessionDataStore.edit { prefs ->
             prefs.remove(KEY_ENCRYPTED_SESSION)
         }

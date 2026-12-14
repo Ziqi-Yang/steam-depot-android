@@ -453,6 +453,45 @@ class GameDetailViewModel(
         }
     }
 
+    fun deleteLocalSaves(
+        relativePaths: List<String>,
+        createBackup: Boolean,
+    ) {
+        if (relativePaths.isEmpty()) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    cloudOperationLabel = "Deleting ${relativePaths.size} local save file(s)...",
+                    errorMessage = null,
+                )
+            }
+            runCatching {
+                container.cloudRepository.deleteLocalSaves(
+                    appId = appId,
+                    relativePaths = relativePaths,
+                    createSnapshotFirst = createBackup,
+                )
+            }.onSuccess { (deletedCount, snapshot) ->
+                val snapNote = if (snapshot != null) " Backup saved: ${snapshot.id}" else ""
+                _state.update {
+                    it.copy(
+                        cloudOperationLabel = null,
+                        statusMessage = "Deleted $deletedCount local save file(s).$snapNote",
+                    )
+                }
+                refreshCloud()
+            }.onFailure { error ->
+                AppLog.e(TAG, "Failed to delete local saves for AppID $appId", error)
+                _state.update {
+                    it.copy(
+                        cloudOperationLabel = null,
+                        errorMessage = error.message ?: "Failed to delete local save file(s).",
+                    )
+                }
+            }
+        }
+    }
+
     fun dismissMessage() {
         _state.update { it.copy(statusMessage = null, errorMessage = null) }
     }

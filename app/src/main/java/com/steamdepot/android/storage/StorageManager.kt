@@ -34,7 +34,7 @@ data class SaveFolderBinding(
 
 data class StorageSettings(
     val customRootPath: String? = null,
-    val maxConcurrentDownloads: Int = 8,
+    val maxConcurrentDownloads: Int = 16,
     val verifyAfterDownload: Boolean = true,
     val autoSnapshotBeforeSync: Boolean = true,
     val snapshotRetentionCount: Int = 10,
@@ -72,7 +72,7 @@ class StorageManager(
                 }
             StorageSettings(
                 customRootPath = prefs[KEY_CUSTOM_ROOT]?.takeIf { it.isNotBlank() },
-                maxConcurrentDownloads = (prefs[KEY_MAX_DOWNLOADS] ?: 8).coerceIn(1, 16),
+                maxConcurrentDownloads = (prefs[KEY_MAX_DOWNLOADS] ?: 16).coerceIn(4, 32),
                 verifyAfterDownload = prefs[KEY_VERIFY_DOWNLOADS] ?: true,
                 autoSnapshotBeforeSync = prefs[KEY_AUTO_SNAPSHOT] ?: true,
                 snapshotRetentionCount = (prefs[KEY_SNAPSHOT_RETENTION] ?: 10).coerceIn(1, 50),
@@ -100,6 +100,13 @@ class StorageManager(
         }
 
     fun externalStorageRoot(): File = Environment.getExternalStorageDirectory()
+
+    fun cdnProbeCacheFile(): File = File(context.cacheDir, "cdn_probe_cache_v1.json")
+
+    fun resetCdnProbeCache() {
+        com.steamdepot.android.download.SteamCdnPool
+            .clearProbeCache(cdnProbeCacheFile())
+    }
 
     fun defaultPublicBaseDir(): File {
         val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -213,7 +220,7 @@ class StorageManager(
 
     suspend fun setMaxConcurrentDownloads(count: Int) {
         context.settingsDataStore.edit { prefs ->
-            prefs[KEY_MAX_DOWNLOADS] = count.coerceIn(1, 16)
+            prefs[KEY_MAX_DOWNLOADS] = count.coerceIn(4, 32)
         }
     }
 
@@ -324,6 +331,37 @@ class StorageManager(
         }
     }
 
+    fun deleteLocalFile(
+        relativePath: String,
+        binding: SaveFolderBinding?,
+        fallbackDir: File,
+    ): Boolean {
+        val sanitizedRel = relativePath.trimStart('/').replace('\\', '/')
+        val treeUriStr = binding?.treeUri
+        if (!treeUriStr.isNullOrBlank()) {
+            val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(treeUriStr))
+            if (rootDoc != null && rootDoc.isDirectory) {
+                return deleteDocumentTreeFile(rootDoc, sanitizedRel)
+            }
+        }
+        val targetDir = binding?.directoryPath?.let(::File) ?: fallbackDir
+        return deleteLocalFileInDirectory(targetDir, sanitizedRel)
+    }
+
+    private fun deleteDocumentTreeFile(
+        rootDir: DocumentFile,
+        relativePath: String,
+    ): Boolean {
+        val segments = relativePath.split('/').filter { it.isNotBlank() && it != "." }
+        if (segments.isEmpty() || segments.any { it == ".." }) return false
+        var current = rootDir
+        for (segment in segments.dropLast(1)) {
+            current = current.findFile(segment)?.takeIf { it.isDirectory } ?: return false
+        }
+        val target = current.findFile(segments.last()) ?: return false
+        return target.delete()
+    }
+
     private fun collectDocumentTreeFiles(
         dir: DocumentFile,
         prefix: String,
@@ -384,3 +422,35 @@ data class LocalSaveFile(
     val sha1Hex: String,
     val bytesProvider: () -> ByteArray,
 )
+
+/**
+ * Safely deletes [relativePath] inside [rootDir], blocking path traversal (`..`) and pruning
+ * empty parent subdirectories up to (never including) [rootDir].
+ */
+internal fun deleteLocalFileInDirectory(
+    rootDir: File,
+    relativePath: String,
+): Boolean {
+    val sanitized = relativePath.trimStart('/').replace('\\', '/')
+    if (sanitized.isBlank()) return false
+    val canonicalRoot = runCatching { rootDir.canonicalFile }.getOrElse { return false }
+    val target = runCatching { File(canonicalRoot, sanitized).canonicalFile }.getOrElse { return false }
+    if (!target.path.startsWith(canonicalRoot.path + File.separator)) {
+        return false
+    }
+    if (!target.exists() || !target.isFile) return false
+    val deleted = target.delete()
+    if (deleted) {
+        var parent = target.parentFile
+        while (parent != null && parent != canonicalRoot) {
+            val remaining = parent.listFiles()
+            if (remaining != null && remaining.isEmpty()) {
+                parent.delete()
+                parent = parent.parentFile
+            } else {
+                break
+            }
+        }
+    }
+    return deleted
+}

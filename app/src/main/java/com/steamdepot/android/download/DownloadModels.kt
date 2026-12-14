@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 enum class TransferStatus {
     QUEUED,
     PREPARING,
+    VALIDATING,
     DOWNLOADING,
     PAUSED,
     COMPLETED,
@@ -37,6 +38,7 @@ data class TransferRecord(
     val bytesPerSecond: Long = 0L,
     val currentFile: String = "",
     val activeDepotId: Int? = null,
+    val activeHost: String = "",
     val errorMessage: String? = null,
     val completedAtMs: Long = 0L,
 )

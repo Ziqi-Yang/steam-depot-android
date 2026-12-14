@@ -414,20 +414,31 @@ private fun ActiveTransferHeroCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 val depotStr = record.activeDepotId?.let { "Depot $it · " } ?: ""
+                val hostStr = record.activeHost.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
                 Text(
-                    text = "$depotStr${record.request.os.replaceFirstChar(Char::uppercase)} · ${record.request.branch}",
+                    text = "$depotStr${record.request.os.replaceFirstChar(Char::uppercase)} · ${record.request.branch}$hostStr",
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.heroCardSubtle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Text(
-                text = if (record.status == TransferStatus.PREPARING && percent == 0) "..." else "$percent%",
+                text =
+                    when {
+                        record.status == TransferStatus.VALIDATING -> "CHK"
+                        record.status == TransferStatus.PREPARING && percent == 0 -> "..."
+                        else -> "$percent%"
+                    },
                 style = MaterialTheme.typography.headlineMedium,
                 color = Color.White,
             )
         }
 
-        if (record.status == TransferStatus.PREPARING && record.progressFraction <= 0f) {
+        if (
+            (record.status == TransferStatus.PREPARING || record.status == TransferStatus.VALIDATING) &&
+            record.progressFraction <= 0f
+        ) {
             LinearProgressIndicator(
                 modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)),
                 color = palette.heroCardAccent,
@@ -451,8 +462,14 @@ private fun ActiveTransferHeroCard(
         )
 
         if (record.currentFile.isNotBlank()) {
+            val prefix =
+                when (record.status) {
+                    TransferStatus.PREPARING -> ""
+                    TransferStatus.VALIDATING -> "Verifying: "
+                    else -> "Writing: "
+                }
             Text(
-                text = "Writing: ${record.currentFile}",
+                text = "$prefix${record.currentFile}",
                 style = MaterialTheme.typography.labelSmall,
                 color = palette.heroCardSubtle,
                 maxLines = 1,

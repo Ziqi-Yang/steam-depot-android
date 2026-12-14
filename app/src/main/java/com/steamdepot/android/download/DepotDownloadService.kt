@@ -15,9 +15,6 @@ import com.steamdepot.android.R
 import com.steamdepot.android.SteamDepotApp
 import com.steamdepot.android.logging.AppLog
 import com.steamdepot.android.util.Formatters
-import `in`.dragonbra.javasteam.depotdownloader.DepotDownloader
-import `in`.dragonbra.javasteam.depotdownloader.IDownloadListener
-import `in`.dragonbra.javasteam.depotdownloader.data.AppItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,15 +27,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.coroutineContext
 
 class DownloadCoordinator internal constructor(
     private val serviceLauncher: (action: String, deleteFiles: Boolean) -> Unit,
@@ -100,7 +94,6 @@ class DownloadCoordinator internal constructor(
                 status = TransferStatus.QUEUED,
             )
         _state.update { current ->
-            // If the same app was previously paused, remove the stale paused entry
             val filteredPaused =
                 current.paused.filterNot {
                     it.request.appId == request.appId && it.request.installDirectory == request.installDirectory
@@ -130,7 +123,7 @@ class DownloadCoordinator internal constructor(
                     request = target.request.copy(verify = true),
                     bytesPerSecond = 0L,
                     errorMessage = null,
-                    currentFile = "Resuming & verifying existing chunks...",
+                    currentFile = "Resuming from checkpoint...",
                 )
             resumedRecord = queuedItem
             current.copy(
@@ -303,8 +296,6 @@ class DepotDownloadService : Service() {
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeTransferJob = AtomicReference<Job?>(null)
-    private val activeCompletionFuture = AtomicReference<CompletableFuture<Void>?>(null)
-    private val activeDownloader = AtomicReference<DepotDownloader?>(null)
     private val pendingStopAction = AtomicReference<StopAction?>(null)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -338,8 +329,7 @@ class DepotDownloadService : Service() {
 
     override fun onDestroy() {
         pendingStopAction.compareAndSet(null, StopAction.PAUSE)
-        runCatching { activeCompletionFuture.getAndSet(null)?.cancel(true) }
-        runCatching { activeDownloader.getAndSet(null)?.close() }
+        activeTransferJob.getAndSet(null)?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -348,11 +338,8 @@ class DepotDownloadService : Service() {
         val currentJob = activeTransferJob.get()
         if (currentJob != null && currentJob.isActive) {
             pendingStopAction.set(action)
-            runCatching { activeCompletionFuture.get()?.cancel(true) }
-            runCatching { activeDownloader.get()?.close() }
             currentJob.cancel(CancellationException("Transfer stopped by user: $action"))
         } else {
-            // Fallback in case the coordinator still holds a stale active record with no live job
             val app = application as SteamDepotApp
             val coordinator = app.container.downloadCoordinator
             when (action) {
@@ -429,168 +416,54 @@ class DepotDownloadService : Service() {
             return
         }
 
-        val licenses = clientManager.licenses.value
         val settings = container.storageManager.settings.first()
-        val installDir = File(request.installDirectory)
-        if (!installDir.exists() && !installDir.mkdirs()) {
-            coordinator.finishActive(
-                status = TransferStatus.FAILED,
-                errorMessage = "Cannot create destination folder: ${request.installDirectory}",
-            )
-            return
-        }
-
-        val downloadParentJob = Job(coroutineContext[Job])
-        var lastSpeedSampleMs = System.currentTimeMillis()
-        var lastSampledBytes = 0L
         var lastNotifMs = 0L
 
         val downloader =
-            DepotDownloader(
-                steamClient = clientManager.client,
-                licenses = licenses,
-                debug = false,
-                useLanCache = false,
-                maxDownloads = settings.maxConcurrentDownloads,
-                maxFileWrites = 1,
-                androidEmulation = request.os.equals("windows", ignoreCase = true),
-                parentJob = downloadParentJob,
+            FastDepotDownloader(
+                clientManager = clientManager,
+                libraryRepository = container.libraryRepository,
+                probeCacheFile = container.storageManager.cdnProbeCacheFile(),
             )
-        activeDownloader.set(downloader)
-        val completionFuture = downloader.getCompletion()
-        activeCompletionFuture.set(completionFuture)
 
-        val listener =
-            object : IDownloadListener {
-                override fun onDownloadStarted(item: `in`.dragonbra.javasteam.depotdownloader.data.DownloadItem) {
-                    if (pendingStopAction.get() != null) return
-                    AppLog.i(TAG, "Download started: ${request.gameName} (AppID ${item.appId})")
-                    coordinator.updateActive {
-                        it.copy(status = TransferStatus.DOWNLOADING)
-                    }
-                    updateNotification(
-                        title = "Downloading ${request.gameName}",
-                        progressPercent = (record.progressFraction * 100).toInt().coerceIn(0, 100),
-                        indeterminate = record.progressFraction <= 0f,
+        try {
+            downloader.download(
+                request = request,
+                maxConcurrentDownloads = settings.maxConcurrentDownloads,
+            ) { snap ->
+                if (pendingStopAction.get() != null) return@download
+                coordinator.updateActive { current ->
+                    current.copy(
+                        status = snap.status,
+                        activeDepotId = snap.activeDepotId ?: current.activeDepotId,
+                        progressFraction =
+                            if (snap.totalBytes > 0L) snap.progressFraction else current.progressFraction,
+                        downloadedBytes =
+                            if (snap.totalBytes > 0L) snap.downloadedBytes else current.downloadedBytes,
+                        totalBytes = if (snap.totalBytes > 0L) snap.totalBytes else current.totalBytes,
+                        bytesPerSecond = snap.bytesPerSecond,
+                        currentFile = snap.currentFile.ifBlank { current.currentFile },
+                        activeHost = snap.activeHost.ifBlank { current.activeHost },
                     )
                 }
 
-                override fun onStatusUpdate(message: String) {
-                    if (pendingStopAction.get() != null) return
-                    AppLog.d(TAG, "Depot status: $message")
-                    coordinator.updateActive { it.copy(currentFile = message) }
-                }
-
-                override fun onChunkCompleted(
-                    depotId: Int,
-                    depotPercentComplete: Float,
-                    compressedBytes: Long,
-                    uncompressedBytes: Long,
-                ) {
-                    if (pendingStopAction.get() != null) return
-                    val now = System.currentTimeMillis()
-                    val elapsedMs = (now - lastSpeedSampleMs).coerceAtLeast(1L)
-                    var speed =
-                        coordinator.state.value.active
-                            ?.bytesPerSecond ?: 0L
-                    if (elapsedMs >= 1_000L) {
-                        val delta = (uncompressedBytes - lastSampledBytes).coerceAtLeast(0L)
-                        speed = (delta * 1_000L) / elapsedMs
-                        lastSpeedSampleMs = now
-                        lastSampledBytes = uncompressedBytes
-                    }
-
-                    val normalized =
-                        if (depotPercentComplete > 1f) {
-                            (depotPercentComplete / 100f).coerceIn(0f, 1f)
-                        } else {
-                            depotPercentComplete.coerceIn(0f, 1f)
+                val now = System.currentTimeMillis()
+                if (now - lastNotifMs >= 1_000L) {
+                    lastNotifMs = now
+                    val pct = (snap.progressFraction * 100).toInt().coerceIn(0, 100)
+                    val title =
+                        when (snap.status) {
+                            TransferStatus.PREPARING -> "Preparing ${request.gameName}..."
+                            TransferStatus.VALIDATING -> "Verifying ${request.gameName}..."
+                            else -> "${request.gameName} · $pct% (${Formatters.formatSpeed(snap.bytesPerSecond)})"
                         }
-
-                    coordinator.updateActive {
-                        val estimatedTotal =
-                            if (it.totalBytes > 0L && uncompressedBytes <= it.totalBytes) {
-                                it.totalBytes
-                            } else if (normalized > 0.01f) {
-                                (uncompressedBytes / normalized).toLong()
-                            } else {
-                                it.totalBytes
-                            }
-                        it.copy(
-                            status = TransferStatus.DOWNLOADING,
-                            activeDepotId = depotId,
-                            progressFraction = normalized,
-                            downloadedBytes = uncompressedBytes,
-                            totalBytes = estimatedTotal,
-                            bytesPerSecond = speed,
-                        )
-                    }
-
-                    if (now - lastNotifMs >= 1_000L) {
-                        lastNotifMs = now
-                        val pct = (normalized * 100).toInt().coerceIn(0, 100)
-                        updateNotification(
-                            title = "${request.gameName} · $pct% (${Formatters.formatSpeed(speed)})",
-                            progressPercent = pct,
-                            indeterminate = false,
-                        )
-                    }
-                }
-
-                override fun onFileCompleted(
-                    depotId: Int,
-                    fileName: String,
-                    depotPercentComplete: Float,
-                ) {
-                    if (pendingStopAction.get() != null) return
-                    coordinator.updateActive {
-                        it.copy(
-                            activeDepotId = depotId,
-                            currentFile = fileName,
-                        )
-                    }
-                }
-
-                override fun onDepotCompleted(
-                    depotId: Int,
-                    compressedBytes: Long,
-                    uncompressedBytes: Long,
-                ) {
-                    AppLog.i(TAG, "Depot $depotId completed (${Formatters.formatBytes(uncompressedBytes)})")
-                }
-
-                override fun onDownloadCompleted(item: `in`.dragonbra.javasteam.depotdownloader.data.DownloadItem) {
-                    AppLog.i(TAG, "Completed download for ${request.gameName}")
-                }
-
-                override fun onDownloadFailed(
-                    item: `in`.dragonbra.javasteam.depotdownloader.data.DownloadItem,
-                    error: Throwable,
-                ) {
-                    if (pendingStopAction.get() != null) return
-                    AppLog.e(TAG, "DepotDownloader reported failure for ${request.gameName}", error)
+                    updateNotification(
+                        title = title,
+                        progressPercent = pct,
+                        indeterminate = snap.totalBytes <= 0L,
+                    )
                 }
             }
-
-        try {
-            downloader.addListener(listener)
-            val appItem =
-                AppItem(
-                    appId = request.appId,
-                    installToGameNameDirectory = false,
-                    installDirectory = request.installDirectory,
-                    branch = request.branch.ifBlank { "public" },
-                    branchPassword = request.branchPassword?.takeIf { it.isNotBlank() },
-                    os = request.os.lowercase(),
-                    osArch = "64",
-                    depot = request.depotIds,
-                    manifest = request.manifestIds,
-                    verify = request.verify,
-                )
-            downloader.add(appItem)
-            downloader.finishAdding()
-            // Cancellable await: wakes immediately on Pause/Cancel unlike blocking awaitCompletion()
-            completionFuture.await()
 
             val stopAction = pendingStopAction.getAndSet(null)
             if (stopAction != null) {
@@ -600,13 +473,11 @@ class DepotDownloadService : Service() {
                 container.libraryRepository.refreshLocalStatusBadges()
             }
         } catch (_: CancellationException) {
-            downloadParentJob.cancel()
-            val stopAction = pendingStopAction.getAndSet(null) ?: StopAction.CANCEL_KEEP_FILES
+            val stopAction = pendingStopAction.getAndSet(null) ?: StopAction.PAUSE
             withContext(NonCancellable) {
                 finalizeStopAction(stopAction, coordinator, request)
             }
         } catch (e: Exception) {
-            downloadParentJob.cancel()
             val stopAction = pendingStopAction.getAndSet(null)
             if (stopAction != null) {
                 withContext(NonCancellable) {
@@ -619,10 +490,6 @@ class DepotDownloadService : Service() {
                     errorMessage = e.message ?: "Depot transfer failed.",
                 )
             }
-        } finally {
-            activeCompletionFuture.compareAndSet(completionFuture, null)
-            activeDownloader.compareAndSet(downloader, null)
-            runCatching { downloader.close() }
         }
     }
 
@@ -633,7 +500,7 @@ class DepotDownloadService : Service() {
     ) {
         when (stopAction) {
             StopAction.PAUSE -> {
-                AppLog.i(TAG, "Transfer paused: ${request.gameName}")
+                AppLog.i(TAG, "Transfer paused cleanly (checkpoint saved): ${request.gameName}")
                 coordinator.pauseCurrentActive()
             }
 

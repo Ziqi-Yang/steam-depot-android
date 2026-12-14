@@ -226,6 +226,7 @@ class SteamAuthManager(
         clientManager.disconnect()
         clientManager.updateLicenses(emptyList())
         _authState.value = AuthState.Idle
+        sessionStore.clearSessionHintSync()
         scope.launch {
             sessionStore.clearSession()
         }

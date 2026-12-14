@@ -78,7 +78,6 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
 
     implementation(libs.javasteam)
-    implementation(libs.javasteam.depotdownloader)
     implementation(libs.bouncycastle)
     implementation(libs.xz)
     implementation("com.github.luben:zstd-jni:${libs.versions.zstdJni.get()}@aar")
