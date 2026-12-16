@@ -40,4 +40,33 @@ class CloudDiffCalculatorTest {
         assertFalse(newFile.isOverwrite)
         assertEquals("%WinAppDataRoaming%/saves/new.sav", newFile.fullCloudPath)
     }
+
+    @Test
+    fun buildPullPlanSkipsSyncedAndPreservesLocalNewerByDefault() {
+        val cloudFiles =
+            listOf(
+                CloudFileEntry("synced.sav", "profile1/saves", 100L, "aaaa", 2_000L),
+                CloudFileEntry("cloud_only.sav", "", 49L, "bbbb", 2_000L),
+                CloudFileEntry("cloud_newer.sav", "profile1/saves", 200L, "cccc", 5_000L),
+                CloudFileEntry("local_newer.sav", "profile1/saves", 150L, "dddd", 1_000L),
+            )
+        val localFiles =
+            mapOf(
+                "synced.sav" to LocalSaveFile("synced.sav", 100L, 2_000L, "AAAA") { byteArrayOf(1) },
+                "cloud_newer.sav" to LocalSaveFile("cloud_newer.sav", 180L, 3_000L, "1111") { byteArrayOf(2) },
+                "local_newer.sav" to LocalSaveFile("local_newer.sav", 160L, 9_000L, "2222") { byteArrayOf(3) },
+                "local_only.sav" to LocalSaveFile("local_only.sav", 50L, 9_000L, "3333") { byteArrayOf(4) },
+            )
+
+        val entries = CloudDiffCalculator.computeSyncEntries(cloudFiles, localFiles)
+
+        val defaultPull = CloudDiffCalculator.buildPullPlan(entries)
+        assertEquals(listOf("cloud_newer.sav", "cloud_only.sav"), defaultPull.map { it.normalizedRelativePath })
+
+        val forcePull = CloudDiffCalculator.buildPullPlan(entries, includeLocalNewer = true)
+        assertEquals(
+            listOf("cloud_newer.sav", "cloud_only.sav", "local_newer.sav"),
+            forcePull.map { it.normalizedRelativePath },
+        )
+    }
 }

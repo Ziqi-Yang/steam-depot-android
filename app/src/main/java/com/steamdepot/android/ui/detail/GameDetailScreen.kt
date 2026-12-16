@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -94,6 +95,7 @@ import com.steamdepot.android.cloud.CloudSyncEntry
 import com.steamdepot.android.cloud.CloudUploadCandidate
 import com.steamdepot.android.cloud.SaveSnapshot
 import com.steamdepot.android.cloud.SaveSyncState
+import com.steamdepot.android.download.DeletionRecord
 import com.steamdepot.android.download.InstalledGameCopy
 import com.steamdepot.android.download.InstalledGameInspector
 import com.steamdepot.android.download.SelectionInstallState
@@ -151,6 +153,9 @@ fun GameDetailScreen(
     onOpenDownloads: () -> Unit,
     onVerifyInstallation: (InstalledGameCopy) -> Unit,
     onDeleteInstallation: (String) -> Unit,
+    onCancelDeletion: (String) -> Unit,
+    onResumeDeletion: (String) -> Unit,
+    onRestoreInterruptedDeletion: (String) -> Unit,
     onPauseActive: () -> Unit,
     onResumePaused: (String) -> Unit,
     onRetryFailed: (String) -> Unit,
@@ -158,6 +163,7 @@ fun GameDetailScreen(
     onBindSaveTreeUri: (android.net.Uri) -> Unit,
     onResetSaveFolder: () -> Unit,
     onPullCloudSaves: () -> Unit,
+    onPullSingleCloudSave: (CloudSyncEntry) -> Unit,
     onRequestPushReview: () -> Unit,
     onConfirmPush: () -> Unit,
     onDismissPush: () -> Unit,
@@ -176,6 +182,7 @@ fun GameDetailScreen(
     var showInstallDirPicker by rememberSaveable { mutableStateOf(false) }
     var showBranchSheet by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteEntries by remember { mutableStateOf<List<CloudSyncEntry>?>(null) }
+    var pendingOverwriteCloudEntry by remember { mutableStateOf<CloudSyncEntry?>(null) }
     var pendingDeleteGame by remember { mutableStateOf<PendingGameDeleteTarget?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -228,6 +235,7 @@ fun GameDetailScreen(
             ?.filter { it.depotId in state.selectedDepotIds }
             .orEmpty()
     val estimatedSizeBytes = selectedDepots.sumOf { it.sizeForBranch(state.selectedBranch) }
+    val pullCount = CloudDiffCalculator.buildPullPlan(state.cloudEntries).size
     val pushCount = CloudDiffCalculator.buildPushPlan(state.cloudEntries).size
     val hasDownloadableDepots = details != null && availablePlatforms.isNotEmpty() && state.selectedDepotIds.isNotEmpty()
 
@@ -268,6 +276,14 @@ fun GameDetailScreen(
         state.failedTransfer?.takeIf {
             InstalledGameInspector.normalizePath(it.request.installDirectory) == currentNormDir
         }
+    val matchingActiveDeletion =
+        state.activeDeletion?.takeIf {
+            InstalledGameInspector.normalizePath(it.request.installDirectory) == currentNormDir
+        } ?: state.activeDeletion
+    val matchingInterruptedDeletion =
+        state.interruptedDeletion?.takeIf {
+            InstalledGameInspector.normalizePath(it.request.installDirectory) == currentNormDir
+        } ?: state.interruptedDeletion
 
     Scaffold(
         containerColor = colors.surface,
@@ -287,6 +303,8 @@ fun GameDetailScreen(
                         matchingPaused = matchingPaused,
                         matchingQueued = matchingQueued,
                         matchingFailed = matchingFailed,
+                        matchingActiveDeletion = matchingActiveDeletion,
+                        matchingInterruptedDeletion = matchingInterruptedDeletion,
                         onRequirePermission = { showPermissionGate = true },
                         onStartDownload = onStartDownload,
                         onOpenDownloads = onOpenDownloads,
@@ -301,6 +319,9 @@ fun GameDetailScreen(
                                     isPartialTransfer = isPartial,
                                 )
                         },
+                        onCancelDeletion = onCancelDeletion,
+                        onResumeDeletion = onResumeDeletion,
+                        onRestoreInterruptedDeletion = onRestoreInterruptedDeletion,
                         onPauseActive = onPauseActive,
                         onResumePaused = onResumePaused,
                         onRetryFailed = onRetryFailed,
@@ -309,7 +330,7 @@ fun GameDetailScreen(
                 }
 
                 1 -> {
-                    val pullEnabled = state.cloudOperationLabel == null && state.cloudEntries.any { it.cloudFile != null }
+                    val pullEnabled = state.cloudOperationLabel == null && pullCount > 0
                     val pushEnabled = state.cloudOperationLabel == null && pushCount > 0
                     Column(
                         modifier =
@@ -342,7 +363,7 @@ fun GameDetailScreen(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Pull Cloud",
+                                        text = if (pullCount > 0) "Pull ($pullCount)" else "Up to Date",
                                         maxLines = 1,
                                         softWrap = false,
                                         overflow = TextOverflow.Ellipsis,
@@ -446,6 +467,14 @@ fun GameDetailScreen(
 
             val installStatusBadge: Triple<String, Color, Color>? =
                 when {
+                    state.activeDeletion != null -> {
+                        Triple("DELETING", Color(0xFFFFD8D6), Color(0xFFA62019).copy(alpha = 0.88f))
+                    }
+
+                    state.interruptedDeletion != null -> {
+                        Triple("PARTIAL", Color(0xFFFFE5C2), Color(0xFFB3590F).copy(alpha = 0.85f))
+                    }
+
                     state.activeTransfer != null -> {
                         Triple("DOWNLOADING", Color(0xFFD6EBFF), Color(0xFF165291).copy(alpha = 0.85f))
                     }
@@ -580,6 +609,13 @@ fun GameDetailScreen(
                         state = state,
                         onPickFolder = { folderPicker.launch(null) },
                         onResetFolder = onResetSaveFolder,
+                        onDownloadEntry = { entry ->
+                            if (entry.syncState == SaveSyncState.LOCAL_NEWER) {
+                                pendingOverwriteCloudEntry = entry
+                            } else {
+                                onPullSingleCloudSave(entry)
+                            }
+                        },
                         onRequestDeleteEntry = { entry -> pendingDeleteEntries = listOf(entry) },
                         onRequestDeleteAllLocal = {
                             val localEntries = state.cloudEntries.filter { it.localSizeBytes != null }
@@ -621,6 +657,19 @@ fun GameDetailScreen(
             autoSnapshotEnabled = state.autoSnapshotEnabled,
             onConfirm = onConfirmPush,
             onDismiss = onDismissPush,
+        )
+    }
+
+    val overwriteEntry = pendingOverwriteCloudEntry
+    if (overwriteEntry != null) {
+        ConfirmOverwriteLocalSaveDialog(
+            entry = overwriteEntry,
+            autoSnapshotEnabled = state.autoSnapshotEnabled,
+            onConfirm = {
+                pendingOverwriteCloudEntry = null
+                onPullSingleCloudSave(overwriteEntry)
+            },
+            onDismiss = { pendingOverwriteCloudEntry = null },
         )
     }
 
@@ -984,12 +1033,17 @@ private fun DepotsBottomBar(
     matchingPaused: TransferRecord?,
     matchingQueued: TransferRecord?,
     matchingFailed: TransferRecord?,
+    matchingActiveDeletion: DeletionRecord?,
+    matchingInterruptedDeletion: DeletionRecord?,
     onRequirePermission: () -> Unit,
     onStartDownload: () -> Unit,
     onOpenDownloads: () -> Unit,
     onForceRefresh: () -> Unit,
     onVerifyInstallation: (InstalledGameCopy) -> Unit,
     onRequestDeleteGame: (installDirectory: String, sizeBytes: Long, isPartial: Boolean) -> Unit,
+    onCancelDeletion: (String) -> Unit,
+    onResumeDeletion: (String) -> Unit,
+    onRestoreInterruptedDeletion: (String) -> Unit,
     onPauseActive: () -> Unit,
     onResumePaused: (String) -> Unit,
     onRetryFailed: (String) -> Unit,
@@ -1015,6 +1069,162 @@ private fun DepotsBottomBar(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             when {
+                matchingActiveDeletion != null -> {
+                    val pct = (matchingActiveDeletion.progressFraction * 100f).toInt().coerceIn(0, 100)
+                    val countText =
+                        if (matchingActiveDeletion.totalFiles > 0) {
+                            "${matchingActiveDeletion.deletedFiles} / ${matchingActiveDeletion.totalFiles} files"
+                        } else if (matchingActiveDeletion.deletedFiles > 0) {
+                            "${matchingActiveDeletion.deletedFiles} files removed"
+                        } else {
+                            "Scanning files..."
+                        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text =
+                                if (matchingActiveDeletion.totalFiles > 0) {
+                                    "Deleting $pct%"
+                                } else {
+                                    "Deleting game files..."
+                                },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = semantic.danger,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = countText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    if (matchingActiveDeletion.totalFiles <= 0) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                            color = semantic.danger,
+                            trackColor = colors.surfaceContainerHigh,
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { matchingActiveDeletion.progressFraction.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                            color = semantic.danger,
+                            trackColor = colors.surfaceContainerHigh,
+                        )
+                    }
+                    if (matchingActiveDeletion.currentPath.isNotBlank()) {
+                        Text(
+                            text = matchingActiveDeletion.currentPath,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = { onCancelDeletion(matchingActiveDeletion.id) },
+                            modifier = Modifier.weight(1f).height(48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            shape = CircleShape,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Cancel", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                        Button(
+                            onClick = onOpenDownloads,
+                            modifier = Modifier.weight(1.2f).height(48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            shape = CircleShape,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("View Downloads", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+
+                matchingInterruptedDeletion != null -> {
+                    val progressNote =
+                        if (matchingInterruptedDeletion.totalFiles > 0) {
+                            "${matchingInterruptedDeletion.deletedFiles} / ${matchingInterruptedDeletion.totalFiles} files removed"
+                        } else if (matchingInterruptedDeletion.deletedFiles > 0) {
+                            "${matchingInterruptedDeletion.deletedFiles} files removed"
+                        } else {
+                            "Partial files remain on disk"
+                        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                if (!hasAllFilesAccess) {
+                                    onRequirePermission()
+                                } else {
+                                    onRestoreInterruptedDeletion(matchingInterruptedDeletion.id)
+                                }
+                            },
+                            modifier = Modifier.weight(1.25f).height(48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            shape = CircleShape,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Re-download", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                        FilledTonalButton(
+                            onClick = { onResumeDeletion(matchingInterruptedDeletion.id) },
+                            modifier = Modifier.weight(1.25f).height(48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            shape = CircleShape,
+                            colors =
+                                ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = semantic.dangerSoft,
+                                    contentColor = semantic.danger,
+                                ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Continue Delete", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Text(
+                        text = "Deletion paused · $progressNote · Surviving files kept",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = semantic.warning,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
                 matchingActive != null -> {
                     val pct = (matchingActive.progressFraction * 100f).toInt().coerceIn(0, 100)
                     val speedStr =
@@ -2528,6 +2738,7 @@ private fun CloudSavesTabContent(
     state: GameDetailUiState,
     onPickFolder: () -> Unit,
     onResetFolder: () -> Unit,
+    onDownloadEntry: (CloudSyncEntry) -> Unit,
     onRequestDeleteEntry: (CloudSyncEntry) -> Unit,
     onRequestDeleteAllLocal: () -> Unit,
     onRefresh: () -> Unit,
@@ -2544,12 +2755,18 @@ private fun CloudSavesTabContent(
         state.cloudEntries.count {
             it.syncState == SaveSyncState.CLOUD_ONLY || it.syncState == SaveSyncState.CLOUD_NEWER
         }
-    val cloudPrefix =
+    val distinctCloudPrefixes =
         state.cloudEntries
-            .firstOrNull { it.pathPrefix.isNotBlank() }
-            ?.pathPrefix
-            ?.trimEnd('/')
-            .orEmpty()
+            .filter { it.cloudFile != null }
+            .map { it.pathPrefix.trimEnd('/') }
+            .distinct()
+    val hasMultiplePrefixes = distinctCloudPrefixes.size > 1
+    val cloudPrefix =
+        if (hasMultiplePrefixes) {
+            ""
+        } else {
+            distinctCloudPrefixes.firstOrNull().orEmpty()
+        }
 
     PullToRefreshBox(
         isRefreshing = state.isLoadingCloud,
@@ -2703,11 +2920,15 @@ private fun CloudSavesTabContent(
                 }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    val actionsEnabled = state.cloudOperationLabel == null && state.downloadingCloudPaths.isEmpty()
                     state.cloudEntries.forEachIndexed { index, entry ->
                         CloudFileRow(
                             entry = entry,
+                            showPathPrefix = hasMultiplePrefixes,
                             shape = groupedCardShape(index, state.cloudEntries.size),
-                            deleteEnabled = state.cloudOperationLabel == null,
+                            actionsEnabled = actionsEnabled,
+                            isDownloading = entry.relativePath in state.downloadingCloudPaths,
+                            onDownloadCloud = { onDownloadEntry(entry) },
                             onDeleteLocal = { onRequestDeleteEntry(entry) },
                         )
                     }
@@ -2739,8 +2960,11 @@ private fun SummaryDotItem(
 @Composable
 private fun CloudFileRow(
     entry: CloudSyncEntry,
+    showPathPrefix: Boolean,
     shape: RoundedCornerShape,
-    deleteEnabled: Boolean,
+    actionsEnabled: Boolean,
+    isDownloading: Boolean,
+    onDownloadCloud: () -> Unit,
     onDeleteLocal: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -2758,12 +2982,25 @@ private fun CloudFileRow(
     val displayTime = entry.cloudFile?.timestampMs ?: entry.localModifiedMs ?: 0L
     val displaySha = entry.cloudFile?.sha1Hex ?: entry.localSha1Hex.orEmpty()
     val hasLocalFile = entry.localSizeBytes != null
+    val hasCloudFile = entry.cloudFile != null
+    val downloadTint =
+        when (entry.syncState) {
+            SaveSyncState.CLOUD_ONLY, SaveSyncState.CLOUD_NEWER -> colors.primary
+            SaveSyncState.LOCAL_NEWER -> semantic.warning
+            else -> colors.onSurfaceVariant.copy(alpha = 0.72f)
+        }
+    val prefixPart =
+        if (showPathPrefix && hasCloudFile) {
+            "${entry.pathPrefix.trimEnd('/').ifBlank { "root" }} · "
+        } else {
+            ""
+        }
 
     ExpressiveSurfaceCard(shape = shape) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
@@ -2775,7 +3012,7 @@ private fun CloudFileRow(
                 )
                 Text(
                     text =
-                        "${Formatters.formatBytes(displaySize)} · ${Formatters.formatTimestamp(displayTime)} · " +
+                        "$prefixPart${Formatters.formatBytes(displaySize)} · ${Formatters.formatTimestamp(displayTime)} · " +
                             Formatters.shortSha(displaySha).take(4),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.onSurfaceVariant,
@@ -2787,30 +3024,108 @@ private fun CloudFileRow(
                 text = pillLabel,
                 textColor = pillFg,
                 backgroundColor = pillBg,
-                minWidth = 76.dp,
+                minWidth = 70.dp,
             )
-            // Fixed-width trailing lane so status pills align vertically across all rows (Artboard 04)
-            Box(
-                modifier = Modifier.size(30.dp),
-                contentAlignment = Alignment.Center,
+            // Fixed-width trailing action lane so status pills align vertically across all rows
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                if (hasLocalFile) {
-                    IconButton(
-                        onClick = onDeleteLocal,
-                        enabled = deleteEnabled,
-                        modifier = Modifier.size(30.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "Delete local ${entry.relativePath}",
-                            tint = colors.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
+                Box(
+                    modifier = Modifier.size(30.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isDownloading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.primary,
                         )
+                    } else if (hasCloudFile) {
+                        IconButton(
+                            onClick = onDownloadCloud,
+                            enabled = actionsEnabled,
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDownload,
+                                contentDescription = "Download ${entry.relativePath} from Steam Cloud",
+                                tint = downloadTint,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier.size(30.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (hasLocalFile) {
+                        IconButton(
+                            onClick = onDeleteLocal,
+                            enabled = actionsEnabled,
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Delete local ${entry.relativePath}",
+                                tint = colors.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun ConfirmOverwriteLocalSaveDialog(
+    entry: CloudSyncEntry,
+    autoSnapshotEnabled: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Overwrite newer local save?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = entry.relativePath,
+                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                    color = colors.onSurface,
+                )
+                Text(
+                    text =
+                        if (autoSnapshotEnabled) {
+                            "Your local file is newer than the Steam Cloud copy. A local zip snapshot will be saved before overwriting it."
+                        } else {
+                            "Your local file is newer than the Steam Cloud copy. Auto-snapshot is disabled, so local changes will be replaced."
+                        },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = semantic.warning, contentColor = Color.White),
+            ) {
+                Text("Download & Overwrite")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable

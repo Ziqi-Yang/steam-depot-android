@@ -62,6 +62,32 @@ object CloudDiffCalculator {
         }
     }
 
+    /**
+     * Selects cloud files that should be downloaded during a bulk "Pull Cloud" operation.
+     * Already-[SaveSyncState.SYNCED] and [SaveSyncState.LOCAL_ONLY] entries are always skipped.
+     * By default [SaveSyncState.LOCAL_NEWER] files are also preserved unless [includeLocalNewer] is true.
+     */
+    fun buildPullPlan(
+        syncEntries: List<CloudSyncEntry>,
+        includeLocalNewer: Boolean = false,
+    ): List<CloudFileEntry> =
+        syncEntries.mapNotNull { entry ->
+            val cloudFile = entry.cloudFile ?: return@mapNotNull null
+            val shouldPull =
+                when (entry.syncState) {
+                    SaveSyncState.CLOUD_ONLY,
+                    SaveSyncState.CLOUD_NEWER,
+                    -> true
+
+                    SaveSyncState.LOCAL_NEWER -> includeLocalNewer
+
+                    SaveSyncState.SYNCED,
+                    SaveSyncState.LOCAL_ONLY,
+                    -> false
+                }
+            if (shouldPull) cloudFile else null
+        }
+
     fun buildPushPlan(
         syncEntries: List<CloudSyncEntry>,
         defaultPrefix: String = "",

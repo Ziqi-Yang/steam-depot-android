@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -69,6 +70,8 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.steamdepot.android.download.AppDownloadRequest
+import com.steamdepot.android.download.DeletionRecord
+import com.steamdepot.android.download.DeletionStatus
 import com.steamdepot.android.download.DownloadQueueState
 import com.steamdepot.android.download.TransferRecord
 import com.steamdepot.android.download.TransferStatus
@@ -130,6 +133,9 @@ fun DownloadsScreen(
     onRemoveQueued: (String) -> Unit,
     onVerifyCompleted: (String) -> Unit,
     onRemoveCompleted: (id: String, deleteFiles: Boolean) -> Unit,
+    onCancelDeletion: (String) -> Unit = {},
+    onResumeDeletion: (String) -> Unit = {},
+    onRestoreInterruptedDeletion: (String) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val semantic = DepotTheme.colors
@@ -181,12 +187,20 @@ fun DownloadsScreen(
                                 Triple("${queueState.activeCount} ACTIVE", colors.onPrimaryContainer, colors.primaryContainer)
                             }
 
+                            queueState.activeDeletionsCount > 0 -> {
+                                Triple("${queueState.activeDeletionsCount} DELETING", semantic.danger, semantic.dangerSoft)
+                            }
+
                             activeVerification != null -> {
                                 Triple("VERIFYING", colors.onPrimaryContainer, colors.primaryContainer)
                             }
 
                             queueState.pausedCount > 0 -> {
                                 Triple("${queueState.pausedCount} PAUSED", semantic.warning, semantic.warningSoft)
+                            }
+
+                            queueState.interruptedDeletionsCount > 0 -> {
+                                Triple("${queueState.interruptedDeletionsCount} PAUSED", semantic.warning, semantic.warningSoft)
                             }
 
                             queueState.failed.isNotEmpty() -> {
@@ -279,7 +293,8 @@ fun DownloadsScreen(
                     queueState.paused.isNotEmpty() ||
                     queueState.failed.isNotEmpty() ||
                     queueState.queued.isNotEmpty() ||
-                    queueState.completed.isNotEmpty()
+                    queueState.completed.isNotEmpty() ||
+                    queueState.deletions.isNotEmpty()
 
             val active = queueState.active
             if (active != null) {
@@ -326,6 +341,53 @@ fun DownloadsScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.onSurfaceVariant,
                         )
+                    }
+                }
+            }
+
+            val activeDeletions = queueState.deletions.filter { it.status == DeletionStatus.DELETING }
+            val interruptedDeletions = queueState.deletions.filter { it.status == DeletionStatus.INTERRUPTED }
+
+            if (activeDeletions.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Deleting · ${activeDeletions.size}", modifier = Modifier.padding(horizontal = 4.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        activeDeletions.forEachIndexed { idx, deletion ->
+                            ActiveDeletionCard(
+                                record = deletion,
+                                headerImageUrl = resolveHeaderUrl(deletion.request.appId),
+                                shape = groupedCardShape(idx, activeDeletions.size),
+                                onOpenGame = { onOpenGame(deletion.request.appId) },
+                                onCancel = { onCancelDeletion(deletion.id) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (interruptedDeletions.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel(
+                        "Interrupted Deletions · ${interruptedDeletions.size}",
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        interruptedDeletions.forEachIndexed { idx, deletion ->
+                            InterruptedDeletionCard(
+                                record = deletion,
+                                headerImageUrl = resolveHeaderUrl(deletion.request.appId),
+                                shape = groupedCardShape(idx, interruptedDeletions.size),
+                                onOpenGame = { onOpenGame(deletion.request.appId) },
+                                onRestore = {
+                                    if (hasAllFilesAccess) {
+                                        onRestoreInterruptedDeletion(deletion.id)
+                                    } else {
+                                        showPermissionGate = true
+                                    }
+                                },
+                                onContinueDelete = { onResumeDeletion(deletion.id) },
+                            )
+                        }
                     }
                 }
             }
@@ -895,6 +957,229 @@ private fun ThroughputSparkline(
                     join = StrokeJoin.Round,
                 ),
         )
+    }
+}
+
+@Composable
+private fun ActiveDeletionCard(
+    record: DeletionRecord,
+    headerImageUrl: String,
+    shape: RoundedCornerShape,
+    onOpenGame: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
+    val percent = (record.progressFraction * 100f).toInt().coerceIn(0, 100)
+    val animatedProgress by animateFloatAsState(
+        targetValue = record.progressFraction.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 180),
+        label = "deleteProgress",
+    )
+
+    ExpressiveSurfaceCard(shape = shape, onClick = onOpenGame) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                GameCoverArtwork(
+                    appId = record.request.appId,
+                    name = record.request.gameName,
+                    primaryUrl = headerImageUrl,
+                    fallbackUrl =
+                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                    modifier = Modifier.width(78.dp).height(36.dp).clip(RoundedCornerShape(9.dp)),
+                    monogramFontSizeSp = 10,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = record.request.gameName,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val filesSummary =
+                        if (record.totalFiles > 0) {
+                            "${record.deletedFiles} / ${record.totalFiles} files removed"
+                        } else if (record.deletedFiles > 0) {
+                            "${record.deletedFiles} files removed"
+                        } else {
+                            "Preparing deletion..."
+                        }
+                    Text(
+                        text = filesSummary,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = semantic.danger,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (record.currentPath.isNotBlank()) {
+                        Text(
+                            text = record.currentPath,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                StatusPill(
+                    text = if (record.totalFiles > 0) "$percent%" else "DEL",
+                    textColor = semantic.danger,
+                    backgroundColor = semantic.dangerSoft,
+                )
+            }
+
+            if (record.totalFiles <= 0) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                    color = semantic.danger,
+                    trackColor = colors.surfaceContainerHigh,
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { animatedProgress },
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                    color = semantic.danger,
+                    trackColor = colors.surfaceContainerHigh,
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onCancel,
+                modifier = Modifier.fillMaxWidth().height(38.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                shape = CircleShape,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Cancel Deletion", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun InterruptedDeletionCard(
+    record: DeletionRecord,
+    headerImageUrl: String,
+    shape: RoundedCornerShape,
+    onOpenGame: () -> Unit,
+    onRestore: () -> Unit,
+    onContinueDelete: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = DepotTheme.colors
+    val percent = (record.progressFraction * 100f).toInt().coerceIn(0, 100)
+
+    ExpressiveSurfaceCard(shape = shape, onClick = onOpenGame) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                GameCoverArtwork(
+                    appId = record.request.appId,
+                    name = record.request.gameName,
+                    primaryUrl = headerImageUrl,
+                    fallbackUrl =
+                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${record.request.appId}/header.jpg",
+                    modifier = Modifier.width(78.dp).height(36.dp).clip(RoundedCornerShape(9.dp)),
+                    monogramFontSizeSp = 10,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = record.request.gameName,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val summary =
+                        if (record.totalFiles > 0) {
+                            "${record.deletedFiles} / ${record.totalFiles} files removed · Surviving files kept"
+                        } else if (record.deletedFiles > 0) {
+                            "${record.deletedFiles} files removed · Surviving files kept"
+                        } else {
+                            "Deletion interrupted · Partial files remain on disk"
+                        }
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = semantic.warning,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                StatusPill(
+                    text = if (record.totalFiles > 0) "$percent%" else "PAUSED",
+                    textColor = semantic.warning,
+                    backgroundColor = semantic.warningSoft,
+                )
+            }
+
+            if (record.totalFiles > 0) {
+                LinearProgressIndicator(
+                    progress = { record.progressFraction.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                    color = semantic.warning,
+                    trackColor = colors.surfaceContainerHigh,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onRestore,
+                    modifier = Modifier.weight(1f).height(38.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = CircleShape,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Re-download", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                FilledTonalButton(
+                    onClick = onContinueDelete,
+                    modifier = Modifier.weight(1f).height(38.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = CircleShape,
+                    colors =
+                        ButtonDefaults.filledTonalButtonColors(
+                            containerColor = semantic.dangerSoft,
+                            contentColor = semantic.danger,
+                        ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Continue Delete", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }
 

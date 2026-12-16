@@ -61,3 +61,7 @@ logs:
 # Capture screenshot from connected emulator/device
 screenshot out="screenshot.png":
     adb exec-out screencap -p > "{{ out }}"
+
+# Seed a synthetic multi-thousand-file game on the connected device for fast deletion testing
+seed-delete-test count="5000" dir_name="Project_Zomboid" depot_id="108604":
+    bash scripts/seed_delete_fixture.sh "{{ count }}" "{{ dir_name }}" "{{ depot_id }}"

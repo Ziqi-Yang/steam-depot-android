@@ -10,6 +10,8 @@ import com.steamdepot.android.cloud.CloudSyncEntry
 import com.steamdepot.android.cloud.CloudUploadCandidate
 import com.steamdepot.android.cloud.SaveSnapshot
 import com.steamdepot.android.download.AppDownloadRequest
+import com.steamdepot.android.download.DeletionRecord
+import com.steamdepot.android.download.DeletionStatus
 import com.steamdepot.android.download.InstalledGameCopy
 import com.steamdepot.android.download.InstalledGameInspector
 import com.steamdepot.android.download.TransferRecord
@@ -53,18 +55,23 @@ data class GameDetailUiState(
     val pausedTransfer: TransferRecord? = null,
     val queuedTransfer: TransferRecord? = null,
     val failedTransfer: TransferRecord? = null,
+    val activeDeletion: DeletionRecord? = null,
+    val interruptedDeletion: DeletionRecord? = null,
     val activeVerification: VerificationProgress? = null,
-    val isDeletingFiles: Boolean = false,
     val isLoadingCloud: Boolean = false,
     val cloudEntries: List<CloudSyncEntry> = emptyList(),
     val snapshots: List<SaveSnapshot> = emptyList(),
     val mappedSaveFolderLabel: String = "",
     val autoSnapshotEnabled: Boolean = true,
     val cloudOperationLabel: String? = null,
+    val downloadingCloudPaths: Set<String> = emptySet(),
     val pendingPushCandidates: List<CloudUploadCandidate>? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
-)
+) {
+    val isDeletingFiles: Boolean
+        get() = activeDeletion != null
+}
 
 class GameDetailViewModel(
     private val appId: Int,
@@ -124,20 +131,52 @@ class GameDetailViewModel(
             }
         }
         viewModelScope.launch {
+            var lastStructuralKey: String? = null
             container.downloadCoordinator.state.collect { dlState ->
                 val active = dlState.active?.takeIf { it.request.appId == appId }
                 val paused = dlState.paused.firstOrNull { it.request.appId == appId }
                 val queued = dlState.queued.firstOrNull { it.request.appId == appId }
                 val failed = dlState.failed.firstOrNull { it.request.appId == appId }
+                val activeDeletion =
+                    dlState.deletions.firstOrNull {
+                        it.request.appId == appId && it.status == DeletionStatus.DELETING
+                    }
+                val interruptedDeletion =
+                    dlState.deletions.firstOrNull {
+                        it.request.appId == appId && it.status == DeletionStatus.INTERRUPTED
+                    }
+                val completedDirs =
+                    dlState.completed
+                        .filter { it.request.appId == appId }
+                        .joinToString(",") { "${it.id}:${it.request.installDirectory}" }
+                val structuralKey =
+                    listOf(
+                        active?.id,
+                        active?.status,
+                        paused?.id,
+                        queued?.id,
+                        failed?.id,
+                        activeDeletion?.id,
+                        activeDeletion?.status,
+                        interruptedDeletion?.id,
+                        interruptedDeletion?.status,
+                        completedDirs,
+                    ).joinToString("|")
+                val shouldRefreshLocal = structuralKey != lastStructuralKey
+                lastStructuralKey = structuralKey
                 _state.update { current ->
                     current.copy(
                         activeTransfer = active,
                         pausedTransfer = paused,
                         queuedTransfer = queued,
                         failedTransfer = failed,
+                        activeDeletion = activeDeletion,
+                        interruptedDeletion = interruptedDeletion,
                     )
                 }
-                refreshLocalInstallState()
+                if (shouldRefreshLocal) {
+                    refreshLocalInstallState()
+                }
             }
         }
         viewModelScope.launch {
@@ -457,6 +496,7 @@ class GameDetailViewModel(
                     dlState.paused.filter { it.request.appId == appId }.forEach { add(it.request.installDirectory) }
                     dlState.queued.filter { it.request.appId == appId }.forEach { add(it.request.installDirectory) }
                     dlState.failed.filter { it.request.appId == appId }.forEach { add(it.request.installDirectory) }
+                    dlState.deletions.filter { it.request.appId == appId }.forEach { add(it.request.installDirectory) }
                 }
             InstalledGameInspector.inspectGameInstallations(
                 appId = appId,
@@ -745,32 +785,51 @@ class GameDetailViewModel(
 
     fun deleteInstallation(installDirectory: String) {
         if (installDirectory.isBlank()) return
-        viewModelScope.launch {
-            _state.update { it.copy(isDeletingFiles = true, errorMessage = null) }
-            val gameName = _state.value.details?.name ?: _state.value.summary?.name ?: "App $appId"
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    container.downloadCoordinator.deleteInstallation(appId, installDirectory)
-                }
-                container.libraryRepository.refreshLocalStatusBadges()
-            }.onSuccess {
-                refreshLocalInstallState()
-                _state.update {
-                    it.copy(
-                        isDeletingFiles = false,
-                        statusMessage = "Deleted $gameName files.",
-                    )
-                }
-            }.onFailure { error ->
-                AppLog.e(TAG, "Failed to delete installed files for AppID $appId", error)
-                _state.update {
-                    it.copy(
-                        isDeletingFiles = false,
-                        errorMessage = error.message ?: "Failed to delete game files.",
-                    )
-                }
+        val current = _state.value
+        val gameName = current.details?.name ?: current.summary?.name ?: "App $appId"
+        val normTarget = InstalledGameInspector.normalizePath(installDirectory)
+        val matchingCopy =
+            current.installedCopies.firstOrNull {
+                InstalledGameInspector.normalizePath(it.installDirectory) == normTarget
             }
-        }
+        val resolvedOs = matchingCopy?.os ?: current.selectedOs
+        val resolvedBranch = matchingCopy?.branch ?: current.selectedBranch
+        val resolvedDepots =
+            matchingCopy
+                ?.installedDepotIds
+                ?.sorted()
+                ?.ifEmpty { current.selectedDepotIds.sorted() }
+                ?: current.selectedDepotIds.sorted()
+        val fallbackRequest =
+            AppDownloadRequest(
+                appId = appId,
+                gameName = gameName,
+                installDirectory = installDirectory,
+                os = resolvedOs,
+                branch = resolvedBranch,
+                branchPassword = current.branchPassword.takeIf { it.isNotBlank() },
+                depotIds = resolvedDepots,
+                verify = true,
+            )
+        container.downloadCoordinator.deleteInstallation(
+            appId = appId,
+            installDirectory = installDirectory,
+            fallbackRequest = fallbackRequest,
+        )
+        _state.update { it.copy(errorMessage = null, statusMessage = "Deleting $gameName files...") }
+    }
+
+    fun cancelActiveDeletion(deletionId: String) {
+        container.downloadCoordinator.cancelDeletion(deletionId)
+    }
+
+    fun resumeInterruptedDeletion(deletionId: String) {
+        container.downloadCoordinator.resumeDeletion(deletionId)
+    }
+
+    fun restoreInterruptedDeletion(deletionId: String): Boolean {
+        if (!container.storageManager.hasAllFilesAccess()) return false
+        return container.downloadCoordinator.restoreFromInterruptedDeletion(deletionId) != null
     }
 
     fun pauseActiveTransfer() {
@@ -816,26 +875,54 @@ class GameDetailViewModel(
     }
 
     fun pullAllCloudSaves() {
-        val filesToPull = _state.value.cloudEntries.mapNotNull { it.cloudFile }
+        val filesToPull = CloudDiffCalculator.buildPullPlan(_state.value.cloudEntries)
         if (filesToPull.isEmpty()) {
-            _state.update { it.copy(statusMessage = "No Steam Cloud files available to pull.") }
+            _state.update { it.copy(statusMessage = "All Steam Cloud saves are already up to date.") }
             return
         }
+        val targetPaths = filesToPull.map { it.normalizedRelativePath }.toSet()
         viewModelScope.launch {
-            _state.update { it.copy(cloudOperationLabel = "Pulling ${filesToPull.size} file(s)...", errorMessage = null) }
+            _state.update {
+                it.copy(
+                    cloudOperationLabel = "Pulling ${filesToPull.size} file(s)...",
+                    downloadingCloudPaths = targetPaths,
+                    errorMessage = null,
+                )
+            }
             runCatching {
                 container.cloudRepository.pullCloudSaves(appId, filesToPull) { done, total, current ->
                     _state.update {
-                        it.copy(cloudOperationLabel = "Pulling $done/$total: $current")
+                        val suffix = if (current.isNotBlank()) ": $current" else ""
+                        it.copy(cloudOperationLabel = "Pulling $done/$total$suffix")
                     }
                 }
-            }.onSuccess { snapshot ->
-                val snapNote = if (snapshot != null) " Backup saved: ${snapshot.id}" else ""
-                _state.update {
-                    it.copy(
-                        cloudOperationLabel = null,
-                        statusMessage = "Pulled ${filesToPull.size} cloud save file(s).$snapNote",
-                    )
+            }.onSuccess { result ->
+                val snapNote = if (result.snapshot != null) " Backup saved: ${result.snapshot.id}" else ""
+                if (result.failedFiles.isEmpty()) {
+                    _state.update {
+                        it.copy(
+                            cloudOperationLabel = null,
+                            downloadingCloudPaths = emptySet(),
+                            statusMessage = "Pulled ${result.pulledCount} cloud save file(s).$snapNote",
+                        )
+                    }
+                } else {
+                    val firstFailure = result.failedFiles.first()
+                    val extra =
+                        if (result.failedFiles.size > 1) {
+                            " (+${result.failedFiles.size - 1} more)"
+                        } else {
+                            ""
+                        }
+                    _state.update {
+                        it.copy(
+                            cloudOperationLabel = null,
+                            downloadingCloudPaths = emptySet(),
+                            errorMessage =
+                                "Pulled ${result.pulledCount}/${result.requestedCount} files; " +
+                                    "failed: ${firstFailure.first} (${firstFailure.second})$extra",
+                        )
+                    }
                 }
                 refreshCloud()
             }.onFailure { error ->
@@ -843,9 +930,60 @@ class GameDetailViewModel(
                 _state.update {
                     it.copy(
                         cloudOperationLabel = null,
+                        downloadingCloudPaths = emptySet(),
                         errorMessage = error.message ?: "Steam Cloud pull failed.",
                     )
                 }
+                refreshCloud()
+            }
+        }
+    }
+
+    fun pullSingleCloudSave(entry: CloudSyncEntry) {
+        val cloudFile = entry.cloudFile ?: return
+        if (_state.value.cloudOperationLabel != null || _state.value.downloadingCloudPaths.isNotEmpty()) return
+        val relPath = entry.relativePath
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    cloudOperationLabel = "Pulling $relPath...",
+                    downloadingCloudPaths = setOf(relPath),
+                    errorMessage = null,
+                )
+            }
+            runCatching {
+                container.cloudRepository.pullCloudSaves(appId, listOf(cloudFile))
+            }.onSuccess { result ->
+                val snapNote = if (result.snapshot != null) " Backup saved: ${result.snapshot.id}" else ""
+                if (result.failedFiles.isEmpty()) {
+                    _state.update {
+                        it.copy(
+                            cloudOperationLabel = null,
+                            downloadingCloudPaths = emptySet(),
+                            statusMessage = "Downloaded $relPath.$snapNote",
+                        )
+                    }
+                } else {
+                    val reason = result.failedFiles.first().second
+                    _state.update {
+                        it.copy(
+                            cloudOperationLabel = null,
+                            downloadingCloudPaths = emptySet(),
+                            errorMessage = "Failed to download $relPath: $reason",
+                        )
+                    }
+                }
+                refreshCloud()
+            }.onFailure { error ->
+                AppLog.e(TAG, "Single cloud pull failed for $relPath (AppID $appId)", error)
+                _state.update {
+                    it.copy(
+                        cloudOperationLabel = null,
+                        downloadingCloudPaths = emptySet(),
+                        errorMessage = error.message ?: "Failed to download $relPath.",
+                    )
+                }
+                refreshCloud()
             }
         }
     }

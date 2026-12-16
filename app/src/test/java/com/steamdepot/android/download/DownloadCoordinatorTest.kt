@@ -1,5 +1,6 @@
 package com.steamdepot.android.download
 
+import `in`.dragonbra.javasteam.types.ChunkData
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -17,7 +18,7 @@ class DownloadCoordinatorTest {
     @Test
     fun `persists active, queued, paused, failed, completed and recovers interrupted active transfer on cold start`() {
         val actions = mutableListOf<Pair<String, Boolean>>()
-        val deletedDirs = mutableListOf<File>()
+        val deletionActions = mutableListOf<Pair<String, String?>>()
         val stateFile = File(tempFolder.root, "downloads_state_v1.json")
         val gameDir1 = File(tempFolder.root, "Download/SteamDepot/games/Mewgenics").apply { mkdirs() }
         val gameDir2 = File(tempFolder.root, "Download/SteamDepot/games/STS2").apply { mkdirs() }
@@ -26,8 +27,8 @@ class DownloadCoordinatorTest {
         val coordinator =
             DownloadCoordinator(
                 serviceLauncher = { action, delete -> actions += action to delete },
+                deletionServiceLauncher = { action, id -> deletionActions += action to id },
                 stateStorageFile = stateFile,
-                deleteDirectory = { dir -> deletedDirs += dir },
             )
 
         // Complete game 3 first so it lands in `completed`
@@ -76,8 +77,8 @@ class DownloadCoordinatorTest {
         val restored =
             DownloadCoordinator(
                 serviceLauncher = { action, delete -> actions += action to delete },
+                deletionServiceLauncher = { action, id -> deletionActions += action to id },
                 stateStorageFile = stateFile,
-                deleteDirectory = { dir -> deletedDirs += dir },
                 readCheckpointBytes = { dir ->
                     if (dir.absolutePath == gameDir1.absolutePath) 520_000_000L else 0L
                 },
@@ -121,7 +122,7 @@ class DownloadCoordinatorTest {
         )
         assertEquals(DepotDownloadService.ACTION_PROCESS to false, actions.last())
 
-        // Cancel paused cleanly removes entry (no CANCELLED log clutter) and deletes directory
+        // Cancel paused cleanly removes entry and schedules background DeletionRecord
         restored.takeNextQueued()
         val pausedAgain = restored.pauseCurrentActive()!!
         restored.cancelPaused(pausedAgain.id, deleteFiles = true)
@@ -133,7 +134,14 @@ class DownloadCoordinatorTest {
             restored.state.value.failed
                 .isEmpty(),
         )
-        assertEquals(1, deletedDirs.size)
+        assertEquals(1, restored.state.value.deletions.size)
+        assertEquals(
+            DeletionStatus.DELETING,
+            restored.state.value.deletions
+                .single()
+                .status,
+        )
+        assertEquals(DepotDownloadService.ACTION_PROCESS_DELETIONS, deletionActions.last().first)
     }
 
     @Test
@@ -333,16 +341,16 @@ class DownloadCoordinatorTest {
     }
 
     @Test
-    fun `deleteInstallation removes only matching directory and leaves sibling platform copies intact`() {
-        val deletedDirs = mutableListOf<File>()
+    fun `deleteInstallation schedules deletion for only matching directory and leaves sibling platform copies intact`() {
+        val deletionActions = mutableListOf<Pair<String, String?>>()
         val winDir = File(tempFolder.root, "games/Hollow_Knight").apply { mkdirs() }
         val linuxDir = File(tempFolder.root, "games/Hollow_Knight_linux").apply { mkdirs() }
 
         val coordinator =
             DownloadCoordinator(
                 serviceLauncher = { _, _ -> },
+                deletionServiceLauncher = { action, id -> deletionActions += action to id },
                 stateStorageFile = null,
-                deleteDirectory = { dir -> deletedDirs += dir },
             )
 
         coordinator.enqueue(
@@ -371,7 +379,8 @@ class DownloadCoordinatorTest {
 
         assertEquals(2, coordinator.state.value.completed.size)
 
-        coordinator.deleteInstallation(appId = 367520, installDirectory = winDir.absolutePath)
+        val deletion = coordinator.deleteInstallation(appId = 367520, installDirectory = winDir.absolutePath)
+        assertNotNull(deletion)
 
         assertEquals(1, coordinator.state.value.completed.size)
         assertEquals(
@@ -380,7 +389,144 @@ class DownloadCoordinatorTest {
                 .single()
                 .request.installDirectory,
         )
-        assertEquals(listOf(winDir.absolutePath), deletedDirs.map { it.absolutePath })
+        assertEquals(1, coordinator.state.value.deletions.size)
+        assertEquals(
+            winDir.absolutePath,
+            coordinator.state.value.deletions
+                .single()
+                .request.installDirectory,
+        )
+        assertEquals(DepotDownloadService.ACTION_PROCESS_DELETIONS, deletionActions.single().first)
+    }
+
+    @Test
+    fun `interrupted deletion recovers on cold start and supports both continue-deleting and re-downloading only deleted parts`() {
+        val actions = mutableListOf<Pair<String, Boolean>>()
+        val deletionActions = mutableListOf<Pair<String, String?>>()
+        val stateFile = File(tempFolder.root, "downloads_state_v1.json")
+        val gameDir = File(tempFolder.root, "games/Project_Zomboid").apply { mkdirs() }
+
+        // Write two completed files tracked in OrderedDepotWriter checkpoint
+        val writer = OrderedDepotWriter(installDir = gameDir, depotId = 108601, manifestId = 555L)
+        val intactBytes = "intact-game-asset-data".toByteArray()
+        val deletedBytes = "deleted-game-asset-data".toByteArray()
+        writer.writeSingleChunkFile("media/intact.dat", intactBytes, executable = false)
+        writer.writeSingleChunkFile("media/deleted.dat", deletedBytes, executable = false)
+        writer.flushCheckpoint()
+
+        val coordinator =
+            DownloadCoordinator(
+                serviceLauncher = { action, delete -> actions += action to delete },
+                deletionServiceLauncher = { action, id -> deletionActions += action to id },
+                stateStorageFile = stateFile,
+            )
+        val req =
+            AppDownloadRequest(
+                appId = 108600,
+                gameName = "Project Zomboid",
+                installDirectory = gameDir.absolutePath,
+                os = "windows",
+                depotIds = listOf(108601),
+            )
+        coordinator.enqueue(req)
+        coordinator.takeNextQueued()
+        val completed = coordinator.finishActive(TransferStatus.COMPLETED)!!
+
+        // Start deletion -> persisted as DELETING
+        val deletion = coordinator.deleteInstallation(108600, gameDir.absolutePath)!!
+        assertEquals(DeletionStatus.DELETING, deletion.status)
+        assertEquals(2, deletion.totalFiles)
+
+        // Case 1: Cancel at 0 deleted files rolls back and restores completed record
+        coordinator.markDeletionInterruptedOrRollback(
+            id = deletion.id,
+            totalDeletedFiles = 0,
+            totalFiles = 2,
+            directoryStillExists = true,
+        )
+        assertTrue(
+            coordinator.state.value.deletions
+                .isEmpty(),
+        )
+        assertEquals(1, coordinator.state.value.completed.size)
+        assertEquals(
+            completed.id,
+            coordinator.state.value.completed
+                .single()
+                .id,
+        )
+
+        // Case 2: Start deletion again, stage into dot-hidden sibling, delete 1 of 2 files, then simulate app force-kill!
+        val deletion2 = coordinator.deleteInstallation(108600, gameDir.absolutePath)!!
+        val stagingDir = DownloadCoordinator.buildStagingDirectory(gameDir)!!
+        assertTrue(gameDir.renameTo(stagingDir))
+        coordinator.setDeletionStagingDirectory(deletion2.id, stagingDir.absolutePath)
+        assertTrue(File(stagingDir, "media/deleted.dat").delete())
+        coordinator.updateDeletionProgress(deletion2.id, deletedFiles = 1, totalFiles = 2, currentPath = "media/deleted.dat")
+        // Force persist by simulating cold-start reload right from disk while DELETING
+        val coldStart =
+            DownloadCoordinator(
+                serviceLauncher = { action, delete -> actions += action to delete },
+                deletionServiceLauncher = { action, id -> deletionActions += action to id },
+                stateStorageFile = stateFile,
+            )
+        assertEquals(1, coldStart.state.value.deletions.size)
+        val recovered =
+            coldStart.state.value.deletions
+                .single()
+        assertEquals(DeletionStatus.INTERRUPTED, recovered.status)
+        assertEquals(108600, recovered.request.appId)
+        assertEquals(stagingDir.absolutePath, recovered.stagingDirectory)
+
+        // Path A: Resume deletion transitions INTERRUPTED -> DELETING and triggers service
+        val resumed = coldStart.resumeDeletion(recovered.id)
+        assertNotNull(resumed)
+        assertEquals(DeletionStatus.DELETING, resumed!!.status)
+        assertEquals(DepotDownloadService.ACTION_PROCESS_DELETIONS, deletionActions.last().first)
+
+        // Interrupt again, then take Path B: Re-download Missing (must rename staging dir back to gameDir!)
+        coldStart.markDeletionInterruptedOrRollback(
+            id = resumed.id,
+            totalDeletedFiles = 1,
+            totalFiles = 2,
+            directoryStillExists = true,
+        )
+        val queuedRepair = coldStart.restoreFromInterruptedDeletion(resumed.id)
+        assertNotNull(queuedRepair)
+        assertTrue("Staging directory should be renamed back to original install dir", gameDir.isDirectory)
+        assertFalse(stagingDir.exists())
+        assertTrue(
+            coldStart.state.value.deletions
+                .isEmpty(),
+        )
+        assertEquals(1, coldStart.state.value.queued.size)
+        assertEquals(DepotDownloadService.ACTION_PROCESS, actions.last().first)
+
+        // Verify OrderedDepotWriter skips the surviving file and ONLY plans chunks for the deleted file!
+        val repairWriter = OrderedDepotWriter(installDir = gameDir, depotId = 108601, manifestId = 555L)
+        val intactChunk =
+            ChunkData(
+                byteArrayOf(1),
+                FastChunkCrypto.steamAdler32(intactBytes, 0, intactBytes.size),
+                0L,
+                intactBytes.size,
+                intactBytes.size,
+            )
+        val deletedChunk =
+            ChunkData(
+                byteArrayOf(2),
+                FastChunkCrypto.steamAdler32(deletedBytes, 0, deletedBytes.size),
+                0L,
+                deletedBytes.size,
+                deletedBytes.size,
+            )
+        val intactPlan = repairWriter.planFileResume("media/intact.dat", intactBytes.size.toLong(), listOf(intactChunk))
+        val deletedPlan = repairWriter.planFileResume("media/deleted.dat", deletedBytes.size.toLong(), listOf(deletedChunk))
+
+        assertTrue("Surviving file should be skipped during repair", intactPlan.alreadyCompleted)
+        assertTrue(intactPlan.neededChunks.isEmpty())
+        assertFalse("Deleted file must be queued for re-download", deletedPlan.alreadyCompleted)
+        assertEquals(1, deletedPlan.neededChunks.size)
     }
 
     @Test

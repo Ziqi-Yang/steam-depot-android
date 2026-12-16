@@ -329,6 +329,12 @@ class FastDepotDownloader(
         if (!installDir.exists() && !installDir.mkdirs()) {
             throw IOException("Cannot create destination directory: ${request.installDirectory}")
         }
+        // Prevent Android MediaScanner from indexing game textures/audio into MediaStore SQLite,
+        // avoiding Gallery clutter and MediaStore unlink overhead during future game deletions.
+        runCatching {
+            val nomedia = File(installDir, ".nomedia")
+            if (!nomedia.exists()) nomedia.createNewFile()
+        }
         val configDir = File(installDir, OrderedDepotWriter.CONFIG_DIR_NAME).apply { mkdirs() }
 
         var activeHostLabel = ""

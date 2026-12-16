@@ -438,9 +438,11 @@ fun SteamDepotRoot(
                                         onVerifyCompleted = { container.downloadCoordinator.verifyCompleted(it) },
                                         onRemoveCompleted = { id, deleteFiles ->
                                             container.downloadCoordinator.removeCompleted(id, deleteFiles)
-                                            if (deleteFiles) {
-                                                scope.launch { container.libraryRepository.refreshLocalStatusBadges() }
-                                            }
+                                        },
+                                        onCancelDeletion = { container.downloadCoordinator.cancelDeletion(it) },
+                                        onResumeDeletion = { container.downloadCoordinator.resumeDeletion(it) },
+                                        onRestoreInterruptedDeletion = {
+                                            container.downloadCoordinator.restoreFromInterruptedDeletion(it)
                                         },
                                     )
                                 }
@@ -575,6 +577,14 @@ fun SteamDepotRoot(
                     },
                     onVerifyInstallation = { copy -> detailVm.verifyInstallation(copy) },
                     onDeleteInstallation = detailVm::deleteInstallation,
+                    onCancelDeletion = detailVm::cancelActiveDeletion,
+                    onResumeDeletion = detailVm::resumeInterruptedDeletion,
+                    onRestoreInterruptedDeletion = { deletionId ->
+                        if (detailVm.restoreInterruptedDeletion(deletionId)) {
+                            selectedTab = MainTab.DOWNLOADS
+                            navController.popBackStack()
+                        }
+                    },
                     onPauseActive = detailVm::pauseActiveTransfer,
                     onResumePaused = { recordId ->
                         if (detailVm.resumePausedTransfer(recordId)) {
@@ -592,6 +602,7 @@ fun SteamDepotRoot(
                     onBindSaveTreeUri = detailVm::bindSaveTreeUri,
                     onResetSaveFolder = detailVm::resetSaveFolderToDefault,
                     onPullCloudSaves = detailVm::pullAllCloudSaves,
+                    onPullSingleCloudSave = detailVm::pullSingleCloudSave,
                     onRequestPushReview = detailVm::requestPushReview,
                     onConfirmPush = detailVm::confirmPushSaves,
                     onDismissPush = detailVm::dismissPushReview,

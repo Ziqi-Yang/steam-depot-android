@@ -35,6 +35,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -59,9 +60,11 @@ data class VerificationOutcome(
 
 class DownloadCoordinator internal constructor(
     private val serviceLauncher: (action: String, deleteFiles: Boolean) -> Unit,
+    private val deletionServiceLauncher: (action: String, deletionId: String?) -> Unit = { action, _ ->
+        serviceLauncher(action, false)
+    },
     private val stateStorageFile: File? = null,
     private val legacyPausedStorageFile: File? = null,
-    private val deleteDirectory: (File) -> Unit = { dir -> safeDeleteDownloadDirectory(dir) },
     private val directoryExists: (File) -> Boolean = { dir -> dir.isDirectory },
     private val readCheckpointBytes: (File) -> Long = { dir -> OrderedDepotWriter.readCheckpointProgressBytes(dir) },
     private val verifyExecutor: (
@@ -91,6 +94,21 @@ class DownloadCoordinator internal constructor(
                 context.startService(intent)
             }
         },
+        deletionServiceLauncher = { action, deletionId ->
+            val intent =
+                Intent(context, DepotDownloadService::class.java)
+                    .setAction(action)
+                    .apply {
+                        if (deletionId != null) {
+                            putExtra(DepotDownloadService.EXTRA_DELETION_ID, deletionId)
+                        }
+                    }
+            if (action == DepotDownloadService.ACTION_PROCESS_DELETIONS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        },
         stateStorageFile = File(context.filesDir, "downloads_state_v1.json"),
         legacyPausedStorageFile = File(context.filesDir, "paused_downloads_v1.json"),
         verifyExecutor = verifyExecutor,
@@ -99,6 +117,7 @@ class DownloadCoordinator internal constructor(
     companion object {
         private const val TAG = "DownloadCoord"
         private const val ACTIVE_PERSIST_INTERVAL_MS = 3_000L
+        private const val DELETION_PERSIST_INTERVAL_MS = 2_000L
         private const val MAX_COMPLETED_ENTRIES = 50
         private const val MAX_SPEED_HISTORY_SAMPLES = 32
         private val json =
@@ -111,22 +130,26 @@ class DownloadCoordinator internal constructor(
             request.appId to InstalledGameInspector.normalizePath(request.installDirectory)
 
         internal fun safeDeleteDownloadDirectory(dir: File) {
-            val normalized = runCatching { dir.canonicalFile }.getOrElse { dir.absoluteFile }
-            val path = normalized.path
-            // Safety guard: never wipe root storage or top-level Download/SteamDepot folders
-            if (
-                path == "/" ||
-                path.endsWith("/Download") ||
-                path.endsWith("/Downloads") ||
-                path.endsWith("/SteamDepot") ||
-                path.endsWith("/SteamDepot/games")
-            ) {
-                AppLog.w(TAG, "Refusing to recursively delete protected directory: $path")
-                return
-            }
-            if (normalized.exists()) {
-                runCatching { normalized.deleteRecursively() }
-                    .onFailure { AppLog.w(TAG, "Failed to delete partial download directory: $path", it) }
+            FastDirectoryDeleter.deleteGameDirectory(dir)
+        }
+
+        internal fun buildStagingDirectory(installDir: File): File? {
+            val normalized = runCatching { installDir.canonicalFile }.getOrElse { installDir.absoluteFile }
+            if (FastDirectoryDeleter.isProtectedDirectory(normalized)) return null
+            val parent = normalized.parentFile ?: return null
+            val name = normalized.name
+            if (name.isBlank() || name.startsWith(".deleting_")) return null
+            return File(parent, ".deleting_$name")
+        }
+
+        internal fun restoreStagingDirectoryIfNeeded(record: DeletionRecord) {
+            val stagingPath = record.stagingDirectory ?: return
+            val stagingDir = File(stagingPath)
+            val targetDir = File(record.request.installDirectory)
+            if (stagingDir.exists() && !targetDir.exists()) {
+                if (!stagingDir.renameTo(targetDir)) {
+                    AppLog.w(TAG, "Failed to restore staging directory $stagingPath -> ${targetDir.path}")
+                }
             }
         }
     }
@@ -134,6 +157,7 @@ class DownloadCoordinator internal constructor(
     private val coordinatorScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val persistLock = Any()
     private val lastActivePersistMs = AtomicLong(0L)
+    private val lastDeletionPersistMs = AtomicLong(0L)
     private val _state = MutableStateFlow(loadPersistedState())
     val state: StateFlow<DownloadQueueState> = _state.asStateFlow()
 
@@ -150,7 +174,7 @@ class DownloadCoordinator internal constructor(
     private var verificationJob: Job? = null
 
     init {
-        // If cold-start recovery promoted an interrupted active entry to paused, flush recovered state cleanly
+        // If cold-start recovery promoted an interrupted active transfer or deletion, flush recovered state cleanly
         if (stateStorageFile != null && hasAnyEntries(_state.value)) {
             persistState()
         }
@@ -170,6 +194,10 @@ class DownloadCoordinator internal constructor(
                 paused = current.paused.filterNot { targetKey(it.request) == key },
                 failed = current.failed.filterNot { targetKey(it.request) == key },
                 completed = current.completed.filterNot { targetKey(it.request) == key },
+                deletions =
+                    current.deletions.filterNot {
+                        targetKey(it.request) == key && it.status == DeletionStatus.INTERRUPTED
+                    },
             )
         }
         persistState()
@@ -232,19 +260,15 @@ class DownloadCoordinator internal constructor(
         id: String,
         deleteFiles: Boolean = true,
     ) {
-        var removed: TransferRecord? = null
+        val target = _state.value.paused.firstOrNull { it.id == id } ?: return
+        if (deleteFiles) {
+            startDeletion(request = target.request, originalRecord = target)
+            return
+        }
         _state.update { current ->
-            val target = current.paused.firstOrNull { it.id == id } ?: return@update current
-            removed = target
-            current.copy(
-                paused = current.paused.filterNot { it.id == id },
-            )
+            current.copy(paused = current.paused.filterNot { it.id == id })
         }
         persistState()
-        val cancelled = removed ?: return
-        if (deleteFiles) {
-            deleteDirectory(File(cancelled.request.installDirectory))
-        }
     }
 
     fun retryFailed(id: String): TransferRecord? {
@@ -276,17 +300,15 @@ class DownloadCoordinator internal constructor(
         id: String,
         deleteFiles: Boolean = false,
     ) {
-        var removed: TransferRecord? = null
+        val target = _state.value.failed.firstOrNull { it.id == id } ?: return
+        if (deleteFiles) {
+            startDeletion(request = target.request, originalRecord = target)
+            return
+        }
         _state.update { current ->
-            val target = current.failed.firstOrNull { it.id == id } ?: return@update current
-            removed = target
             current.copy(failed = current.failed.filterNot { it.id == id })
         }
         persistState()
-        val dismissed = removed ?: return
-        if (deleteFiles) {
-            deleteDirectory(File(dismissed.request.installDirectory))
-        }
     }
 
     fun clearVerificationOutcome() {
@@ -392,46 +414,147 @@ class DownloadCoordinator internal constructor(
     }
 
     /**
-     * Removes any download records matching `(appId, installDirectory)` and deletes the directory
-     * from storage. Other platform copies of the same game in separate folders are left untouched.
+     * Starts an asynchronous, persisted, cancellable deletion for `(appId, installDirectory)`.
+     * Other platform copies of the same game in separate folders are left untouched.
      */
     fun deleteInstallation(
         appId: Int,
         installDirectory: String,
-    ) {
+        fallbackRequest: AppDownloadRequest? = null,
+    ): DeletionRecord? {
         val key = appId to InstalledGameInspector.normalizePath(installDirectory)
-        val active = _state.value.active
+        val snapshot = _state.value
+        val active = snapshot.active
         if (active != null && targetKey(active.request) == key) {
             cancelActive(deleteFiles = true)
-            return
+            return null
         }
+        val existingRecord =
+            snapshot.completed.firstOrNull { targetKey(it.request) == key }
+                ?: snapshot.paused.firstOrNull { targetKey(it.request) == key }
+                ?: snapshot.failed.firstOrNull { targetKey(it.request) == key }
+                ?: snapshot.queued.firstOrNull { targetKey(it.request) == key }
+        val resolvedRequest =
+            existingRecord?.request
+                ?: fallbackRequest
+                ?: AppDownloadRequest(
+                    appId = appId,
+                    gameName = "App $appId",
+                    installDirectory = installDirectory,
+                )
+        return startDeletion(
+            request = resolvedRequest,
+            originalRecord = existingRecord,
+        )
+    }
+
+    /**
+     * Persists a [DeletionRecord] in [DeletionStatus.DELETING] and dispatches [DepotDownloadService]
+     * to run fast parallel deletion off the UI thread.
+     */
+    fun startDeletion(
+        request: AppDownloadRequest,
+        originalRecord: TransferRecord? = null,
+    ): DeletionRecord {
+        val key = targetKey(request)
+        val existing = _state.value.deletions.firstOrNull { targetKey(it.request) == key }
+        if (existing != null && existing.status == DeletionStatus.DELETING) {
+            deletionServiceLauncher(DepotDownloadService.ACTION_PROCESS_DELETIONS, existing.id)
+            return existing
+        }
+
+        val initialEstimate =
+            existing?.totalFiles?.takeIf { it > 0 }
+                ?: runCatching {
+                    FastDirectoryDeleter.estimateFileCountFromMetadata(File(request.installDirectory))
+                }.getOrDefault(0)
+        val record =
+            if (existing != null) {
+                existing.copy(
+                    status = DeletionStatus.DELETING,
+                    totalFiles = maxOf(existing.totalFiles, initialEstimate),
+                    currentPath = "",
+                )
+            } else {
+                DeletionRecord(
+                    id = UUID.randomUUID().toString(),
+                    request = request,
+                    status = DeletionStatus.DELETING,
+                    deletedFiles = 0,
+                    totalFiles = initialEstimate,
+                    currentPath = "",
+                    originalRecord = originalRecord,
+                )
+            }
+
         _state.update { current ->
             current.copy(
                 queued = current.queued.filterNot { targetKey(it.request) == key },
                 paused = current.paused.filterNot { targetKey(it.request) == key },
                 failed = current.failed.filterNot { targetKey(it.request) == key },
                 completed = current.completed.filterNot { targetKey(it.request) == key },
+                deletions = current.deletions.filterNot { targetKey(it.request) == key } + record,
             )
         }
         persistState()
-        deleteDirectory(File(installDirectory))
+        deletionServiceLauncher(DepotDownloadService.ACTION_PROCESS_DELETIONS, record.id)
+        return record
+    }
+
+    fun cancelDeletion(id: String) {
+        val target = _state.value.deletions.firstOrNull { it.id == id } ?: return
+        if (target.status != DeletionStatus.DELETING) return
+        deletionServiceLauncher(DepotDownloadService.ACTION_CANCEL_DELETION, id)
+    }
+
+    fun resumeDeletion(id: String): DeletionRecord? {
+        var resumed: DeletionRecord? = null
+        _state.update { current ->
+            val target = current.deletions.firstOrNull { it.id == id } ?: return@update current
+            if (target.status == DeletionStatus.DELETING) {
+                resumed = target
+                return@update current
+            }
+            val updated = target.copy(status = DeletionStatus.DELETING, currentPath = "")
+            resumed = updated
+            current.copy(
+                deletions = current.deletions.map { if (it.id == id) updated else it },
+            )
+        }
+        val active = resumed ?: return null
+        persistState()
+        deletionServiceLauncher(DepotDownloadService.ACTION_PROCESS_DELETIONS, active.id)
+        return active
+    }
+
+    /**
+     * Cancels an interrupted deletion and enqueues a repair download for the deleted files.
+     * Because `.DepotDownloader/` is preserved until Stage 2 of deletion, `OrderedDepotWriter`
+     * skips surviving files on disk and re-downloads only the missing/deleted parts.
+     */
+    fun restoreFromInterruptedDeletion(id: String): TransferRecord? {
+        val target = _state.value.deletions.firstOrNull { it.id == id } ?: return null
+        if (target.status != DeletionStatus.INTERRUPTED) return null
+        restoreStagingDirectoryIfNeeded(target)
+        _state.update { current ->
+            current.copy(deletions = current.deletions.filterNot { it.id == id })
+        }
+        return enqueue(target.request.copy(verify = true))
     }
 
     fun removeCompleted(
         id: String,
         deleteFiles: Boolean = false,
     ) {
-        var removed: TransferRecord? = null
+        val target = _state.value.completed.firstOrNull { it.id == id } ?: return
+        if (deleteFiles) {
+            startDeletion(request = target.request, originalRecord = target)
+            return
+        }
         _state.update { current ->
-            val target = current.completed.firstOrNull { it.id == id } ?: return@update current
-            removed = target
             current.copy(completed = current.completed.filterNot { it.id == id })
         }
         persistState()
-        val target = removed ?: return
-        if (deleteFiles) {
-            deleteDirectory(File(target.request.installDirectory))
-        }
     }
 
     fun removeQueued(id: String) {
@@ -439,6 +562,167 @@ class DownloadCoordinator internal constructor(
             current.copy(queued = current.queued.filterNot { it.id == id })
         }
         persistState()
+    }
+
+    internal fun nextPendingDeletion(): DeletionRecord? = _state.value.deletions.firstOrNull { it.status == DeletionStatus.DELETING }
+
+    internal fun setDeletionStagingDirectory(
+        id: String,
+        stagingPath: String,
+    ) {
+        var changed = false
+        _state.update { current ->
+            val idx = current.deletions.indexOfFirst { it.id == id }
+            if (idx < 0) return@update current
+            val existing = current.deletions[idx]
+            if (existing.stagingDirectory == stagingPath) return@update current
+            changed = true
+            val list = current.deletions.toMutableList()
+            list[idx] = existing.copy(stagingDirectory = stagingPath)
+            current.copy(deletions = list)
+        }
+        if (changed) {
+            persistState()
+        }
+    }
+
+    internal fun updateDeletionProgress(
+        id: String,
+        deletedFiles: Int,
+        totalFiles: Int,
+        currentPath: String,
+    ) {
+        var changed = false
+        _state.update { current ->
+            val idx = current.deletions.indexOfFirst { it.id == id }
+            if (idx < 0) return@update current
+            val existing = current.deletions[idx]
+            if (existing.status != DeletionStatus.DELETING) return@update current
+            val updated =
+                existing.copy(
+                    deletedFiles = maxOf(existing.deletedFiles, deletedFiles),
+                    totalFiles = maxOf(existing.totalFiles, totalFiles, deletedFiles),
+                    currentPath = currentPath,
+                )
+            if (updated == existing) return@update current
+            changed = true
+            val list = current.deletions.toMutableList()
+            list[idx] = updated
+            current.copy(deletions = list)
+        }
+        if (changed) {
+            val now = System.currentTimeMillis()
+            if (now - lastDeletionPersistMs.get() >= DELETION_PERSIST_INTERVAL_MS) {
+                lastDeletionPersistMs.set(now)
+                persistState()
+            }
+        }
+    }
+
+    internal fun completeDeletion(id: String) {
+        var removed = false
+        _state.update { current ->
+            if (current.deletions.none { it.id == id }) return@update current
+            removed = true
+            current.copy(deletions = current.deletions.filterNot { it.id == id })
+        }
+        if (removed) {
+            persistState()
+        }
+    }
+
+    /**
+     * Handles cancellation or interruption of an in-flight deletion:
+     * - If 0 files were deleted in total (cancelled before touching disk), cleanly rolls back and
+     *   restores [DeletionRecord.originalRecord] if one existed.
+     * - If >= 1 file was deleted and files still remain on disk, transitions to [DeletionStatus.INTERRUPTED].
+     */
+    internal fun markDeletionInterruptedOrRollback(
+        id: String,
+        totalDeletedFiles: Int,
+        totalFiles: Int,
+        directoryStillExists: Boolean = true,
+    ) {
+        var changed = false
+        _state.update { current ->
+            val target = current.deletions.firstOrNull { it.id == id } ?: return@update current
+            changed = true
+            if (!directoryStillExists) {
+                return@update current.copy(deletions = current.deletions.filterNot { it.id == id })
+            }
+            val effectiveDeleted = maxOf(target.deletedFiles, totalDeletedFiles)
+            val effectiveTotal = maxOf(target.totalFiles, totalFiles, effectiveDeleted)
+            if (effectiveDeleted == 0) {
+                restoreStagingDirectoryIfNeeded(target)
+                val orig = target.originalRecord
+                val withoutDeletion = current.copy(deletions = current.deletions.filterNot { it.id == id })
+                if (orig == null) {
+                    withoutDeletion
+                } else {
+                    val key = targetKey(orig.request)
+                    when (orig.status) {
+                        TransferStatus.COMPLETED -> {
+                            withoutDeletion.copy(
+                                completed =
+                                    (listOf(orig) + withoutDeletion.completed.filterNot { targetKey(it.request) == key })
+                                        .take(MAX_COMPLETED_ENTRIES),
+                            )
+                        }
+
+                        TransferStatus.PAUSED -> {
+                            withoutDeletion.copy(
+                                paused = listOf(orig) + withoutDeletion.paused.filterNot { targetKey(it.request) == key },
+                            )
+                        }
+
+                        TransferStatus.FAILED -> {
+                            withoutDeletion.copy(
+                                failed = listOf(orig) + withoutDeletion.failed.filterNot { targetKey(it.request) == key },
+                            )
+                        }
+
+                        else -> {
+                            withoutDeletion
+                        }
+                    }
+                }
+            } else {
+                val interrupted =
+                    target.copy(
+                        status = DeletionStatus.INTERRUPTED,
+                        deletedFiles = effectiveDeleted,
+                        totalFiles = effectiveTotal,
+                        currentPath = "",
+                    )
+                current.copy(
+                    deletions = current.deletions.map { if (it.id == id) interrupted else it },
+                )
+            }
+        }
+        if (changed) {
+            persistState()
+        }
+    }
+
+    internal fun interruptAllActiveDeletions() {
+        var changed = false
+        _state.update { current ->
+            if (current.deletions.none { it.status == DeletionStatus.DELETING }) return@update current
+            changed = true
+            current.copy(
+                deletions =
+                    current.deletions.map { rec ->
+                        if (rec.status == DeletionStatus.DELETING) {
+                            rec.copy(status = DeletionStatus.INTERRUPTED, currentPath = "")
+                        } else {
+                            rec
+                        }
+                    },
+            )
+        }
+        if (changed) {
+            persistState()
+        }
     }
 
     internal fun takeNextQueued(): TransferRecord? {
@@ -597,11 +881,13 @@ class DownloadCoordinator internal constructor(
     }
 
     /**
-     * Recovers persisted transfers when the process starts fresh (after crash, kill, or reboot):
+     * Recovers persisted transfers and deletions when the process starts fresh (after crash, kill, or reboot):
      * - Any previously `active` transfer is automatically promoted to `paused` so the user
      *   immediately sees it on DownloadsScreen with Resume/Cancel controls.
+     * - Any previously `DELETING` or `INTERRUPTED` deletion whose install folder still exists is
+     *   promoted to `INTERRUPTED` so the user can choose "Continue Deleting" or "Re-download Missing".
      * - Reconciles paused/failed byte progress with on-disk `.DepotDownloader/resume_*_v1.json`.
-     * - Prunes completed entries whose install folder was deleted externally.
+     * - Prunes completed entries and deletions whose install folder was deleted externally.
      */
     private fun recoverStateOnColdStart(persisted: PersistedDownloadState): DownloadQueueState {
         val recoveredPaused = mutableListOf<TransferRecord>()
@@ -642,6 +928,19 @@ class DownloadCoordinator internal constructor(
                 .filter { seenKeys.add(targetKey(it.request)) }
                 .map { reconcileRecordWithDisk(it.copy(status = TransferStatus.FAILED, bytesPerSecond = 0L)) }
 
+        val recoveredDeletions =
+            persisted.deletions
+                .filter { seenKeys.add(targetKey(it.request)) }
+                .filter { rec ->
+                    val stagingExists = rec.stagingDirectory?.let { directoryExists(File(it)) } == true
+                    stagingExists || directoryExists(File(rec.request.installDirectory))
+                }.map { rec ->
+                    rec.copy(
+                        status = DeletionStatus.INTERRUPTED,
+                        currentPath = "",
+                    )
+                }
+
         val recoveredCompleted =
             persisted.completed
                 .filter { seenKeys.add(targetKey(it.request)) }
@@ -655,6 +954,7 @@ class DownloadCoordinator internal constructor(
             paused = recoveredPaused,
             failed = recoveredFailed,
             completed = recoveredCompleted,
+            deletions = recoveredDeletions,
         )
     }
 
@@ -679,7 +979,8 @@ class DownloadCoordinator internal constructor(
             snapshot.queued.isNotEmpty() ||
             snapshot.paused.isNotEmpty() ||
             snapshot.failed.isNotEmpty() ||
-            snapshot.completed.isNotEmpty()
+            snapshot.completed.isNotEmpty() ||
+            snapshot.deletions.isNotEmpty()
 
     private fun persistState() {
         val file = stateStorageFile ?: return
@@ -698,6 +999,7 @@ class DownloadCoordinator internal constructor(
                         paused = snapshot.paused,
                         failed = snapshot.failed,
                         completed = snapshot.completed,
+                        deletions = snapshot.deletions,
                     )
                 val encoded = json.encodeToString(payload)
                 file.parentFile?.mkdirs()
@@ -718,12 +1020,16 @@ class DepotDownloadService : Service() {
     companion object {
         private const val TAG = "DepotDownloadSvc"
         private const val NOTIFICATION_ID = 4101
+        private const val DELETION_NOTIFICATION_ID = 4102
         private const val WAKELOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L // 4 hours safety ceiling
         private const val LOGIN_WAIT_TIMEOUT_MS = 20_000L
         const val ACTION_PROCESS = "com.steamdepot.android.action.PROCESS_DOWNLOADS"
         const val ACTION_PAUSE_ACTIVE = "com.steamdepot.android.action.PAUSE_ACTIVE"
         const val ACTION_CANCEL_ACTIVE = "com.steamdepot.android.action.CANCEL_ACTIVE"
+        const val ACTION_PROCESS_DELETIONS = "com.steamdepot.android.action.PROCESS_DELETIONS"
+        const val ACTION_CANCEL_DELETION = "com.steamdepot.android.action.CANCEL_DELETION"
         const val EXTRA_DELETE_FILES = "com.steamdepot.android.extra.DELETE_FILES"
+        const val EXTRA_DELETION_ID = "com.steamdepot.android.extra.DELETION_ID"
     }
 
     private enum class StopAction {
@@ -734,6 +1040,9 @@ class DepotDownloadService : Service() {
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeTransferJob = AtomicReference<Job?>(null)
+    private val activeDeletionJob = AtomicReference<Job?>(null)
+    private val activeDeletionId = AtomicReference<String?>(null)
+    private val activeDeletionCancelled = AtomicBoolean(false)
     private val pendingStopAction = AtomicReference<StopAction?>(null)
     private val wakeLockGuard = Any()
     private var wakeLock: PowerManager.WakeLock? = null
@@ -762,8 +1071,31 @@ class DepotDownloadService : Service() {
                 )
             }
 
+            ACTION_PROCESS_DELETIONS -> {
+                if (!inForeground) {
+                    val deletionId = intent.getStringExtra(EXTRA_DELETION_ID)
+                    startForegroundWithNotification(
+                        buildDeletionNotification(
+                            title = "Deleting game files...",
+                            progressPercent = 0,
+                            indeterminate = true,
+                            deletionId = deletionId,
+                        ),
+                    )
+                }
+                processDeletionsIfIdle()
+            }
+
+            ACTION_CANCEL_DELETION -> {
+                val deletionId = intent.getStringExtra(EXTRA_DELETION_ID)
+                AppLog.i(TAG, "Cancellation requested for game deletion id=$deletionId")
+                handleCancelDeletion(deletionId)
+            }
+
             else -> {
-                startForegroundWithNotification("Preparing Steam depot transfer...", 0, true)
+                startForegroundWithNotification(
+                    buildDownloadNotification("Preparing Steam depot transfer...", 0, true),
+                )
                 processQueueIfIdle()
             }
         }
@@ -772,11 +1104,15 @@ class DepotDownloadService : Service() {
 
     override fun onDestroy() {
         pendingStopAction.compareAndSet(null, StopAction.PAUSE)
+        activeDeletionCancelled.set(true)
         activeTransferJob.getAndSet(null)?.cancel()
+        activeDeletionJob.getAndSet(null)?.cancel()
         runCatching {
             val app = application as? SteamDepotApp
             app?.container?.downloadCoordinator?.pauseCurrentActive()
+            app?.container?.downloadCoordinator?.interruptAllActiveDeletions()
         }
+        cancelSecondaryDeletionNotification()
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
@@ -812,6 +1148,33 @@ class DepotDownloadService : Service() {
         }
     }
 
+    private fun stopSelfIfAllIdle() {
+        val transferRunning = activeTransferJob.get()?.isActive == true
+        val deletionRunning = activeDeletionJob.get()?.isActive == true
+        if (transferRunning || deletionRunning) return
+        val app = application as? SteamDepotApp
+        val coordinator = app?.container?.downloadCoordinator
+        if (coordinator != null) {
+            if (coordinator.state.value.queued
+                    .isNotEmpty()
+            ) {
+                processQueueIfIdle()
+                return
+            }
+            if (coordinator.nextPendingDeletion() != null) {
+                processDeletionsIfIdle()
+                return
+            }
+        }
+        cancelSecondaryDeletionNotification()
+        releaseWakeLock()
+        if (inForeground) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            inForeground = false
+        }
+        stopSelf()
+    }
+
     private fun handleStopRequest(action: StopAction) {
         val currentJob = activeTransferJob.get()
         if (currentJob != null && currentJob.isActive) {
@@ -832,14 +1195,37 @@ class DepotDownloadService : Service() {
                 StopAction.CANCEL_DELETE_FILES -> {
                     val finished = coordinator.finishActive(status = TransferStatus.CANCELLED)
                     if (finished != null) {
-                        serviceScope.launch {
-                            DownloadCoordinator.safeDeleteDownloadDirectory(File(finished.request.installDirectory))
-                        }
+                        coordinator.startDeletion(request = finished.request, originalRecord = null)
                     }
                 }
             }
             processQueueIfIdle()
         }
+    }
+
+    private fun handleCancelDeletion(deletionId: String?) {
+        val app = application as SteamDepotApp
+        val coordinator = app.container.downloadCoordinator
+        val targetId = deletionId ?: activeDeletionId.get() ?: return
+        if (activeDeletionId.get() == targetId && activeDeletionJob.get()?.isActive == true) {
+            activeDeletionCancelled.set(true)
+            return
+        }
+        val queuedRecord =
+            coordinator.state.value.deletions
+                .firstOrNull { it.id == targetId }
+        if (queuedRecord != null && queuedRecord.status == DeletionStatus.DELETING) {
+            val activeDirExists =
+                queuedRecord.stagingDirectory?.let { File(it).exists() } == true ||
+                    File(queuedRecord.request.installDirectory).exists()
+            coordinator.markDeletionInterruptedOrRollback(
+                id = queuedRecord.id,
+                totalDeletedFiles = queuedRecord.deletedFiles,
+                totalFiles = queuedRecord.totalFiles,
+                directoryStillExists = activeDirExists,
+            )
+        }
+        stopSelfIfAllIdle()
     }
 
     private fun processQueueIfIdle() {
@@ -848,12 +1234,7 @@ class DepotDownloadService : Service() {
         val coordinator = app.container.downloadCoordinator
         val next = coordinator.takeNextQueued()
         if (next == null) {
-            releaseWakeLock()
-            if (inForeground) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                inForeground = false
-            }
-            stopSelf()
+            stopSelfIfAllIdle()
             return
         }
 
@@ -870,6 +1251,138 @@ class DepotDownloadService : Service() {
                 }
             }
         activeTransferJob.set(job)
+    }
+
+    private fun processDeletionsIfIdle() {
+        if (activeDeletionJob.get()?.isActive == true) return
+        val app = application as SteamDepotApp
+        val coordinator = app.container.downloadCoordinator
+        val next = coordinator.nextPendingDeletion()
+        if (next == null) {
+            cancelSecondaryDeletionNotification()
+            stopSelfIfAllIdle()
+            return
+        }
+
+        activeDeletionId.set(next.id)
+        activeDeletionCancelled.set(false)
+        val job =
+            serviceScope.launch {
+                acquireWakeLock()
+                try {
+                    runSingleDeletion(app, next)
+                } finally {
+                    activeDeletionId.set(null)
+                    activeDeletionJob.set(null)
+                    withContext(NonCancellable) {
+                        processDeletionsIfIdle()
+                    }
+                }
+            }
+        activeDeletionJob.set(job)
+    }
+
+    private suspend fun runSingleDeletion(
+        app: SteamDepotApp,
+        record: DeletionRecord,
+    ) {
+        val container = app.container
+        val coordinator = container.downloadCoordinator
+        val gameName = record.request.gameName
+        var lastNotifMs = 0L
+
+        fun postDeletionNotification(
+            deleted: Int,
+            total: Int,
+            force: Boolean = false,
+        ) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastNotifMs < 500L) return
+            lastNotifMs = now
+            val pct =
+                if (total > 0) ((deleted.toFloat() / total.toFloat()) * 100f).toInt().coerceIn(0, 100) else 0
+            val title =
+                if (total > 0) {
+                    "Deleting $gameName · $pct% ($deleted/$total files)"
+                } else {
+                    "Deleting $gameName · $deleted files removed"
+                }
+            val notif =
+                buildDeletionNotification(
+                    title = title,
+                    progressPercent = pct,
+                    indeterminate = total <= 0,
+                    deletionId = record.id,
+                )
+            val nm = getSystemService(NotificationManager::class.java)
+            if (activeTransferJob.get()?.isActive == true) {
+                nm.notify(DELETION_NOTIFICATION_ID, notif)
+            } else {
+                nm.notify(NOTIFICATION_ID, notif)
+            }
+        }
+
+        postDeletionNotification(record.deletedFiles, record.totalFiles, force = true)
+
+        // Stage visible game folders into a dot-hidden sibling (`.deleting_<name>`) so Android
+        // MediaProvider FUSE skips per-file MediaStore SQLite lookups (~2x faster on .png/.ogg/.wav).
+        // The staging path is persisted so cancellation or force-stop can still resume deleting or
+        // atomically rename back for "Re-download Missing".
+        val targetDir = resolveOrStageDeletionDir(coordinator, record)
+
+        val result =
+            FastDirectoryDeleter.deleteGameDirectory(
+                dir = targetDir,
+                priorDeletedFiles = record.deletedFiles,
+                priorTotalFiles = record.totalFiles,
+                isCancelled = { activeDeletionCancelled.get() },
+            ) { progress ->
+                coordinator.updateDeletionProgress(
+                    id = record.id,
+                    deletedFiles = progress.deletedFiles,
+                    totalFiles = progress.totalFiles,
+                    currentPath = progress.currentPath,
+                )
+                postDeletionNotification(progress.deletedFiles, progress.totalFiles)
+            }
+
+        withContext(NonCancellable) {
+            if (result.completed || !result.directoryStillExists) {
+                coordinator.completeDeletion(record.id)
+                runCatching { container.libraryRepository.refreshLocalStatusBadges() }
+            } else {
+                coordinator.markDeletionInterruptedOrRollback(
+                    id = record.id,
+                    totalDeletedFiles = result.totalDeletedFiles,
+                    totalFiles = result.totalFiles,
+                    directoryStillExists = result.directoryStillExists,
+                )
+                runCatching { container.libraryRepository.refreshLocalStatusBadges() }
+            }
+        }
+    }
+
+    private fun resolveOrStageDeletionDir(
+        coordinator: DownloadCoordinator,
+        record: DeletionRecord,
+    ): File {
+        val existingStaging = record.stagingDirectory?.let(::File)
+        if (existingStaging != null && existingStaging.exists()) {
+            return existingStaging
+        }
+        val installDir = File(record.request.installDirectory)
+        if (!installDir.exists()) {
+            return existingStaging ?: installDir
+        }
+        val candidateStaging = DownloadCoordinator.buildStagingDirectory(installDir)
+        if (candidateStaging != null && !candidateStaging.exists() && !activeDeletionCancelled.get()) {
+            if (installDir.renameTo(candidateStaging)) {
+                coordinator.setDeletionStagingDirectory(record.id, candidateStaging.path)
+                AppLog.i(TAG, "Staged deletion folder to dot-hidden ${candidateStaging.name} for faster FUSE unlink")
+                return candidateStaging
+            }
+        }
+        return installDir
     }
 
     private suspend fun runSingleTransfer(
@@ -958,7 +1471,7 @@ class DepotDownloadService : Service() {
                             TransferStatus.VALIDATING -> "Verifying ${request.gameName}..."
                             else -> "${request.gameName} · $pct% (${Formatters.formatSpeed(snap.bytesPerSecond)})"
                         }
-                    updateNotification(
+                    updateDownloadNotification(
                         title = title,
                         progressPercent = pct,
                         indeterminate = snap.totalBytes <= 0L,
@@ -1011,19 +1524,17 @@ class DepotDownloadService : Service() {
             }
 
             StopAction.CANCEL_DELETE_FILES -> {
-                AppLog.i(TAG, "Transfer cancelled (deleting partial files): ${request.gameName}")
-                coordinator.finishActive(status = TransferStatus.CANCELLED)
-                DownloadCoordinator.safeDeleteDownloadDirectory(File(request.installDirectory))
+                AppLog.i(TAG, "Transfer cancelled (queueing background deletion): ${request.gameName}")
+                val cancelled = coordinator.finishActive(status = TransferStatus.CANCELLED)
+                coordinator.startDeletion(
+                    request = cancelled?.request ?: request,
+                    originalRecord = null,
+                )
             }
         }
     }
 
-    private fun startForegroundWithNotification(
-        title: String,
-        progressPercent: Int,
-        indeterminate: Boolean,
-    ) {
-        val notification = buildNotification(title, progressPercent, indeterminate)
+    private fun startForegroundWithNotification(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -1036,16 +1547,23 @@ class DepotDownloadService : Service() {
         inForeground = true
     }
 
-    private fun updateNotification(
+    private fun updateDownloadNotification(
         title: String,
         progressPercent: Int,
         indeterminate: Boolean,
     ) {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(title, progressPercent, indeterminate))
+        nm.notify(NOTIFICATION_ID, buildDownloadNotification(title, progressPercent, indeterminate))
     }
 
-    private fun buildNotification(
+    private fun cancelSecondaryDeletionNotification() {
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.cancel(DELETION_NOTIFICATION_ID)
+        }
+    }
+
+    private fun buildDownloadNotification(
         title: String,
         progressPercent: Int,
         indeterminate: Boolean,
@@ -1083,6 +1601,42 @@ class DepotDownloadService : Service() {
             .setContentIntent(openIntent)
             .addAction(0, "Pause", pauseIntent)
             .addAction(0, "Cancel", cancelIntent)
+            .build()
+    }
+
+    private fun buildDeletionNotification(
+        title: String,
+        progressPercent: Int,
+        indeterminate: Boolean,
+        deletionId: String?,
+    ): Notification {
+        val openIntent =
+            PendingIntent.getActivity(
+                this,
+                0,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        val stopDeleteIntent =
+            PendingIntent.getService(
+                this,
+                3,
+                Intent(this, DepotDownloadService::class.java)
+                    .setAction(ACTION_CANCEL_DELETION)
+                    .apply {
+                        if (deletionId != null) putExtra(EXTRA_DELETION_ID, deletionId)
+                    },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        return NotificationCompat
+            .Builder(this, SteamDepotApp.CHANNEL_DOWNLOADS)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(title)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, progressPercent, indeterminate)
+            .setContentIntent(openIntent)
+            .addAction(0, "Stop", stopDeleteIntent)
             .build()
     }
 }

@@ -15,6 +15,12 @@ enum class TransferStatus {
 }
 
 @Serializable
+enum class DeletionStatus {
+    DELETING,
+    INTERRUPTED,
+}
+
+@Serializable
 data class AppDownloadRequest(
     val appId: Int,
     val gameName: String,
@@ -44,6 +50,26 @@ data class TransferRecord(
 )
 
 @Serializable
+data class DeletionRecord(
+    val id: String,
+    val request: AppDownloadRequest,
+    val status: DeletionStatus,
+    val deletedFiles: Int = 0,
+    val totalFiles: Int = 0,
+    val currentPath: String = "",
+    val stagingDirectory: String? = null,
+    val originalRecord: TransferRecord? = null,
+) {
+    val progressFraction: Float
+        get() =
+            if (totalFiles > 0) {
+                (deletedFiles.toFloat() / totalFiles.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+}
+
+@Serializable
 data class PersistedDownloadState(
     val version: Int = 1,
     val active: TransferRecord? = null,
@@ -51,6 +77,7 @@ data class PersistedDownloadState(
     val paused: List<TransferRecord> = emptyList(),
     val failed: List<TransferRecord> = emptyList(),
     val completed: List<TransferRecord> = emptyList(),
+    val deletions: List<DeletionRecord> = emptyList(),
 )
 
 data class DownloadQueueState(
@@ -59,6 +86,7 @@ data class DownloadQueueState(
     val paused: List<TransferRecord> = emptyList(),
     val failed: List<TransferRecord> = emptyList(),
     val completed: List<TransferRecord> = emptyList(),
+    val deletions: List<DeletionRecord> = emptyList(),
 ) {
     val activeCount: Int
         get() = (if (active != null) 1 else 0) + queued.size
@@ -66,6 +94,12 @@ data class DownloadQueueState(
     val pausedCount: Int
         get() = paused.size
 
+    val activeDeletionsCount: Int
+        get() = deletions.count { it.status == DeletionStatus.DELETING }
+
+    val interruptedDeletionsCount: Int
+        get() = deletions.count { it.status == DeletionStatus.INTERRUPTED }
+
     val badgeCount: Int
-        get() = activeCount + pausedCount + failed.size
+        get() = activeCount + pausedCount + failed.size + deletions.size
 }

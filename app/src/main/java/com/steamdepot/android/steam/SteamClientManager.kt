@@ -6,6 +6,7 @@ import com.steamdepot.android.logging.AppLog
 import com.steamdepot.android.steam.transport.StableWebSocketConnection
 import `in`.dragonbra.javasteam.networking.steam3.IConnectionFactory
 import `in`.dragonbra.javasteam.networking.steam3.ProtocolTypes
+import `in`.dragonbra.javasteam.rpc.service.Cloud
 import `in`.dragonbra.javasteam.rpc.service.Player
 import `in`.dragonbra.javasteam.steam.discovery.FileServerListProvider
 import `in`.dragonbra.javasteam.steam.discovery.ServerRecord
@@ -130,6 +131,7 @@ class SteamClientManager(
     val cloud: SteamCloud = client.getHandler(SteamCloud::class.java)!!
     val content: SteamContent = client.getHandler(SteamContent::class.java)!!
     val unifiedMessages: SteamUnifiedMessages = client.getHandler(SteamUnifiedMessages::class.java)!!
+    val cloudService: Cloud = unifiedMessages.createService(Cloud::class.java)
     val playerService: Player = unifiedMessages.createService(Player::class.java)
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)

@@ -72,6 +72,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.steamdepot.android.download.DeletionStatus
 import com.steamdepot.android.download.DownloadQueueState
 import com.steamdepot.android.library.GameSummary
 import com.steamdepot.android.library.LibrarySortMode
@@ -487,10 +488,20 @@ fun LibraryScreen(
                         items(filteredGames, key = { it.appId }) { game ->
                             val activeTransfer = downloadState.active?.takeIf { it.request.appId == game.appId }
                             val pausedTransfer = downloadState.paused.firstOrNull { it.request.appId == game.appId }
+                            val activeDeletion =
+                                downloadState.deletions.firstOrNull {
+                                    it.request.appId == game.appId && it.status == DeletionStatus.DELETING
+                                }
+                            val interruptedDeletion =
+                                downloadState.deletions.firstOrNull {
+                                    it.request.appId == game.appId && it.status == DeletionStatus.INTERRUPTED
+                                }
                             GamePosterCard(
                                 game = game,
                                 activeFraction = activeTransfer?.progressFraction,
                                 pausedPercent = pausedTransfer?.let { (it.progressFraction * 100).toInt() },
+                                deletingFraction = activeDeletion?.progressFraction,
+                                hasInterruptedDeletion = interruptedDeletion != null,
                                 onArtworkMissing = { onArtworkMissing(game.appId) },
                                 onClick = { onOpenGame(game.appId) },
                             )
@@ -507,11 +518,21 @@ fun LibraryScreen(
                         itemsIndexed(filteredGames, key = { _, g -> g.appId }) { index, game ->
                             val activeTransfer = downloadState.active?.takeIf { it.request.appId == game.appId }
                             val pausedTransfer = downloadState.paused.firstOrNull { it.request.appId == game.appId }
+                            val activeDeletion =
+                                downloadState.deletions.firstOrNull {
+                                    it.request.appId == game.appId && it.status == DeletionStatus.DELETING
+                                }
+                            val interruptedDeletion =
+                                downloadState.deletions.firstOrNull {
+                                    it.request.appId == game.appId && it.status == DeletionStatus.INTERRUPTED
+                                }
                             GameListRowCard(
                                 game = game,
                                 shape = groupedCardShape(index, filteredGames.size),
                                 activePercent = activeTransfer?.let { (it.progressFraction * 100).toInt() },
                                 pausedPercent = pausedTransfer?.let { (it.progressFraction * 100).toInt() },
+                                deletingPercent = activeDeletion?.let { (it.progressFraction * 100).toInt() },
+                                hasInterruptedDeletion = interruptedDeletion != null,
                                 onArtworkMissing = { onArtworkMissing(game.appId) },
                                 onClick = { onOpenGame(game.appId) },
                             )
@@ -630,11 +651,14 @@ private fun GamePosterCard(
     game: GameSummary,
     activeFraction: Float?,
     pausedPercent: Int?,
+    deletingFraction: Float? = null,
+    hasInterruptedDeletion: Boolean = false,
     onArtworkMissing: () -> Unit,
     onClick: () -> Unit,
 ) {
     val semantic = DepotTheme.colors
     val activePercent = activeFraction?.let { (it * 100).toInt().coerceIn(0, 100) }
+    val deletingPercent = deletingFraction?.let { (it * 100).toInt().coerceIn(0, 100) }
     val subtitle =
         remember(game.appId, game.developer, game.playtimeMinutes) {
             val playtime = Formatters.formatPlaytime(game.playtimeMinutes)
@@ -687,6 +711,22 @@ private fun GamePosterCard(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             when {
+                deletingPercent != null -> {
+                    StatusPill(
+                        text = if (deletingPercent > 0) "$deletingPercent% DEL" else "DELETING",
+                        textColor = Color.White,
+                        backgroundColor = Color(0xFFA62019).copy(alpha = 0.94f),
+                    )
+                }
+
+                hasInterruptedDeletion -> {
+                    StatusPill(
+                        text = "PARTIAL",
+                        textColor = Color.White,
+                        backgroundColor = Color(0xFFB3590F).copy(alpha = 0.94f),
+                    )
+                }
+
                 activePercent != null -> {
                     StatusPill(
                         text = "$activePercent% DL",
@@ -754,7 +794,8 @@ private fun GamePosterCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (activeFraction != null) {
+            val barFraction = deletingFraction ?: activeFraction
+            if (barFraction != null) {
                 Box(
                     modifier =
                         Modifier
@@ -767,10 +808,10 @@ private fun GamePosterCard(
                     Box(
                         modifier =
                             Modifier
-                                .fillMaxWidth(activeFraction.coerceIn(0f, 1f))
+                                .fillMaxWidth(barFraction.coerceIn(0f, 1f))
                                 .height(4.dp)
                                 .clip(CircleShape)
-                                .background(semantic.heroCardAccent),
+                                .background(if (deletingFraction != null) semantic.danger else semantic.heroCardAccent),
                     )
                 }
             }
@@ -784,6 +825,8 @@ private fun GameListRowCard(
     shape: RoundedCornerShape,
     activePercent: Int?,
     pausedPercent: Int?,
+    deletingPercent: Int? = null,
+    hasInterruptedDeletion: Boolean = false,
     onArtworkMissing: () -> Unit,
     onClick: () -> Unit,
 ) {
@@ -828,7 +871,19 @@ private fun GameListRowCard(
                         color = colors.onSurfaceVariant,
                         fontFamily = FontFamily.Monospace,
                     )
-                    if (activePercent != null) {
+                    if (deletingPercent != null) {
+                        StatusPill(
+                            text = if (deletingPercent > 0) "$deletingPercent% DEL" else "DELETING",
+                            textColor = semantic.danger,
+                            backgroundColor = semantic.dangerSoft,
+                        )
+                    } else if (hasInterruptedDeletion) {
+                        StatusPill(
+                            text = "PARTIAL",
+                            textColor = semantic.warning,
+                            backgroundColor = semantic.warningSoft,
+                        )
+                    } else if (activePercent != null) {
                         StatusPill(
                             text = "$activePercent% DL",
                             textColor = colors.onPrimaryContainer,
@@ -840,8 +895,7 @@ private fun GameListRowCard(
                             textColor = semantic.warning,
                             backgroundColor = semantic.warningSoft,
                         )
-                    }
-                    if (game.isDownloaded) {
+                    } else if (game.isDownloaded) {
                         StatusPill(
                             text = "LOCAL",
                             textColor = semantic.success,
