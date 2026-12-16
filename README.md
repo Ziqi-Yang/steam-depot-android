@@ -6,7 +6,7 @@
 
 **A fast, native Android Steam depot downloader & Steam Cloud save manager.**
 
-Pull PC game depots directly into shared Android storage (for Winlator, GameNative, PC transfers, or archival) and inspect, back up, pull, and push Steam Cloud saves—connecting directly to official Steam3 servers with zero third-party backend.
+Download owned Steam game files directly into shared Android storage—no PC required—for bring-your-own-files Android game ports and standalone launchers, Winlator, or archival, and inspect, back up, pull, and push Steam Cloud saves. Connects directly to official Steam3 servers with zero third-party backend.
 
 [![Latest Release](https://img.shields.io/github/v/release/Ziqi-Yang/steam-depot-android?style=flat-square&logo=github)](https://github.com/Ziqi-Yang/steam-depot-android/releases/latest)
 [![Platform](https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com/)
@@ -14,9 +14,25 @@ Pull PC game depots directly into shared Android storage (for Winlator, GameNati
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
 [![JavaSteam](https://img.shields.io/badge/Steam3-JavaSteam%201.8.0-1B2838?style=flat-square&logo=steam&logoColor=white)](https://github.com/Longi94/JavaSteam)
 
-[Download](#download) · [Features](#features) · [Screenshots](#screenshots) · [Architecture](#architecture) · [Build from Source](#building-from-source) · [Permissions](#permissions) · [Disclaimer](#disclaimer)
+[Download](#download) · [Use Cases](#use-cases) · [Screenshots](#screenshots) · [Features](#features) · [Architecture](#architecture) · [Build from Source](#building-from-source) · [Permissions](#permissions) · [Disclaimer](#disclaimer)
 
 </div>
+
+---
+
+## Use Cases
+
+While all-in-one clients like **GameNative** can already download Steam games on their own, many unofficial Android ports and standalone launchers ship **no game files** and require you to supply files from your own Steam copy. **Steam Depot** lets you fetch them straight onto your device without a PC:
+
+- **Android game ports & launchers** *(unaffiliated examples)*:
+  - [**Sts2MobileLauncher**](https://github.com/ModinMobileSTS/Sts2MobileLauncher) — *Slay the Spire 2*
+  - [**mewgenics-android**](https://github.com/zwaetschge/mewgenics-android) — *Mewgenics*
+  - [**Zomdroid**](https://github.com/udarmolota/zomdroid) — *Project Zomboid*
+  - [**HK: Dual Souls**](https://github.com/igawa6/dualsouls) — *Hollow Knight* (AYN Thor)
+  - …and other bring-your-own-files ports, recompilations, or on-device patchers.
+- **Standalone containers & emulators** such as **Winlator** that read unpacked game folders from shared storage.
+- **Cross-device Steam Cloud saves** — bind a port's local save folder via Android's Storage Access Framework (SAF) to diff, back up, pull, and push saves against Steam Cloud.
+- **Version pinning & offline archival** — pick Windows/Linux/macOS depots, switch beta branches, pin a specific **Manifest ID** when a port expects a particular build, or transfer/archive game files.
 
 ---
 
@@ -62,7 +78,7 @@ Pull PC game depots directly into shared Android storage (for Winlator, GameNati
 ### Multi-Platform, Branch & Storage Control
 - **Platform & Depot Selection**: Inspect real Steam PICS metadata to pick **Windows**, **Linux**, or **macOS** depots, view exact per-branch uncompressed & compressed download sizes, switch `public` / beta / password-protected branches, or pin specific **Manifest IDs**.
 - **Installed Game Management**: Detects installed copies on disk and in Downloads history, surfaces **Verify**, **Update**, **Branch Switch**, **Resume**, and **Delete** controls directly on the Game Details page, and warns on multi-platform folder conflicts with a one-tap sibling folder switch (`<Game>_<os>`).
-- **Flexible Shared Storage**: Downloads directly into shared storage (`/storage/emulated/0/Download/SteamDepot/games/`) or any custom folder so external emulators and file managers can access game files immediately.
+- **Flexible Shared Storage**: Downloads directly into shared storage (`/storage/emulated/0/Download/SteamDepot/games/`) or any custom folder so external ports, launchers, emulators, and file managers can access game files immediately.
 
 ### Steam Cloud Saves & Automatic Snapshots
 - **SHA-1 Diff Inspection**: Enumerates Steam Cloud files directly via Steam3 UFS and compares local vs. cloud state (`SYNCED`, `CLOUD`, `LOCAL NEW`, `MODIFIED`, `OUTDATED`).
@@ -221,7 +237,7 @@ The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`. Signe
 | Permission | Purpose |
 | --- | --- |
 | `INTERNET` & `ACCESS_NETWORK_STATE` | Connect directly to official Steam3 CM servers and SteamPipe CDN nodes |
-| `MANAGE_EXTERNAL_STORAGE` *(All Files Access)* | Write unpacked PC game files and resume checkpoints directly into shared storage (`Download/SteamDepot/`) for use by external launchers and file managers |
+| `MANAGE_EXTERNAL_STORAGE` *(All Files Access)* | Write unpacked PC game files and resume checkpoints directly into shared storage (`Download/SteamDepot/`) for use by external ports, launchers, emulators, and file managers |
 | `FOREGROUND_SERVICE` & `FOREGROUND_SERVICE_DATA_SYNC` | Keep multi-gigabyte depot transfers running reliably when the app is backgrounded |
 | `WAKE_LOCK` | Prevent CPU sleep from stalling active foreground depot downloads |
 | `POST_NOTIFICATIONS` | Show live download progress, speed, and Pause/Cancel notification actions on Android 13+ |
