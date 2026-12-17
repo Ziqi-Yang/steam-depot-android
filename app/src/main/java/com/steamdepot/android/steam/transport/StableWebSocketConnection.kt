@@ -15,6 +15,7 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.WebSocketSession
 import io.ktor.websocket.close
 import io.ktor.websocket.readBytes
+import io.ktor.websocket.readReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -25,14 +26,18 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import kotlin.time.Duration.Companion.seconds
 
-internal class StableWebSocketConnection : Connection() {
+internal class StableWebSocketConnection(
+    private val onCloseReason: (String) -> Unit = {},
+) : Connection() {
     companion object {
         private const val TAG = "SteamWS"
-        private val PING_INTERVAL = 5.seconds
+        private val PING_INTERVAL = 20.seconds
+        private const val CLOSE_REASON_WAIT_MS = 250L
         private val UNSPECIFIED_ADDRESS: InetAddress = InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0))
     }
 
@@ -103,6 +108,7 @@ internal class StableWebSocketConnection : Connection() {
                         return@launch
                     }
 
+                    var lastCloseFrameReason: String? = null
                     newSession.incoming.consumeEach { frame ->
                         if (!isCurrentGeneration(generation)) return@consumeEach
                         when (frame) {
@@ -114,7 +120,9 @@ internal class StableWebSocketConnection : Connection() {
                             }
 
                             is Frame.Close -> {
-                                AppLog.d(TAG, "WebSocket received Close frame")
+                                val reason = runCatching { frame.readReason() }.getOrNull()
+                                lastCloseFrameReason = formatCloseReason(reason?.code, reason?.message)
+                                AppLog.i(TAG, "WebSocket received Close frame ($lastCloseFrameReason)")
                             }
 
                             else -> {
@@ -124,18 +132,32 @@ internal class StableWebSocketConnection : Connection() {
                     }
 
                     if (isCurrentGeneration(generation)) {
+                        val sessionReason =
+                            runCatching {
+                                withTimeoutOrNull(CLOSE_REASON_WAIT_MS) { newSession.closeReason.await() }
+                            }.getOrNull()
+                        val reasonText =
+                            lastCloseFrameReason
+                                ?: sessionReason?.let { formatCloseReason(it.code, it.message) }
+                                ?: "WebSocket closed by server"
+                        AppLog.i(TAG, "WebSocket stream ended for ${endPoint.hostString}:${endPoint.port}: $reasonText")
+                        onCloseReason(reasonText)
                         disconnectInternal(userInitiated = false)
                     }
                 } catch (_: TimeoutCancellationException) {
-                    AppLog.w(TAG, "WebSocket connect timed out for ${endPoint.hostString}:${endPoint.port}")
+                    val reasonText = "WebSocket connect timed out (${endPoint.hostString}:${endPoint.port})"
+                    AppLog.w(TAG, reasonText)
                     if (isCurrentGeneration(generation)) {
+                        onCloseReason(reasonText)
                         disconnectInternal(userInitiated = false)
                     }
                 } catch (_: CancellationException) {
                     // Normal cancellation during disconnect
                 } catch (e: Exception) {
+                    val reasonText = "WebSocket error (${e::class.simpleName}: ${e.message ?: "unknown"})"
                     AppLog.w(TAG, "WebSocket error for ${endPoint.hostString}:${endPoint.port}", e)
                     if (isCurrentGeneration(generation)) {
+                        onCloseReason(reasonText)
                         disconnectInternal(userInitiated = false)
                     }
                 }
@@ -193,7 +215,10 @@ internal class StableWebSocketConnection : Connection() {
                 activeSession.send(Frame.Binary(true, data))
             } catch (e: Exception) {
                 AppLog.w(TAG, "WebSocket send failed", e)
-                disconnectInternal(userInitiated = false)
+                if (session === activeSession) {
+                    onCloseReason("WebSocket send failed (${e::class.simpleName})")
+                    disconnectInternal(userInitiated = false)
+                }
             }
         }
     }
@@ -236,6 +261,19 @@ internal class StableWebSocketConnection : Connection() {
         synchronized(lifecycleLock) {
             !disconnecting && lifecycleGeneration == generation
         }
+
+    private fun formatCloseReason(
+        code: Short?,
+        message: String?,
+    ): String {
+        val cleanMsg = message?.trim().orEmpty()
+        return when {
+            code != null && cleanMsg.isNotEmpty() -> "WebSocket closed ($code: $cleanMsg)"
+            code != null -> "WebSocket closed (code $code)"
+            cleanMsg.isNotEmpty() -> "WebSocket closed ($cleanMsg)"
+            else -> "WebSocket closed"
+        }
+    }
 
     private data class TransportResources(
         val job: Job?,

@@ -2,28 +2,37 @@ package com.steamdepot.android.library
 
 import android.content.Context
 import com.steamdepot.android.logging.AppLog
+import com.steamdepot.android.steam.ConnectionState
 import com.steamdepot.android.steam.SteamClientManager
+import com.steamdepot.android.steam.shouldAbortOnCancellation
 import com.steamdepot.android.storage.StorageManager
 import `in`.dragonbra.javasteam.enums.EResult
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesPlayerSteamclient.CPlayer_GetOwnedGames_Request
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.PICSProductInfo
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.PICSRequest
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.callback.PICSProductInfoCallback
+import `in`.dragonbra.javasteam.types.JobID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -32,6 +41,24 @@ import okhttp3.Request
 import java.io.File
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+
+data class LibrarySyncKey(
+    val steamId: Long,
+    val hasLicenses: Boolean,
+)
+
+internal fun shouldAutoSyncLibrary(
+    steamId: Long,
+    connectionState: ConnectionState,
+    hasLicenses: Boolean,
+    isGamesEmpty: Boolean,
+    isRefreshing: Boolean,
+    lastCleanSyncKey: LibrarySyncKey?,
+): Boolean {
+    if (steamId == 0L || connectionState != ConnectionState.LOGGED_IN) return false
+    if (!isGamesEmpty || isRefreshing) return false
+    return lastCleanSyncKey != LibrarySyncKey(steamId = steamId, hasLicenses = hasLicenses)
+}
 
 class SteamLibraryRepository(
     private val context: Context,
@@ -42,8 +69,9 @@ class SteamLibraryRepository(
         private const val TAG = "SteamLibrary"
         private const val PACKAGE_BATCH_SIZE = 60
         private const val APP_STREAM_BATCH_SIZE = 40
-        private const val PICS_TIMEOUT_MS = 20_000L
-        private const val RPC_TIMEOUT_MS = 15_000L
+        private const val PICS_TIMEOUT_MS = 30_000L
+        private const val RPC_TIMEOUT_MS = 45_000L
+        private const val LICENSE_WAIT_TIMEOUT_MS = 10_000L
         private val json =
             Json {
                 ignoreUnknownKeys = true
@@ -78,7 +106,25 @@ class SteamLibraryRepository(
     private val _syncProgress = MutableStateFlow<LibrarySyncProgress?>(null)
     val syncProgress: StateFlow<LibrarySyncProgress?> = _syncProgress.asStateFlow()
 
+    private val _syncError = MutableStateFlow<String?>(null)
+    val syncError: StateFlow<String?> = _syncError.asStateFlow()
+
+    private val _lastCleanSyncKey = MutableStateFlow<LibrarySyncKey?>(null)
+    val lastCleanSyncKey: StateFlow<LibrarySyncKey?> = _lastCleanSyncKey.asStateFlow()
+
     private val detailsCache = LinkedHashMap<Int, GameDetails>()
+
+    fun clearSyncState() {
+        _syncError.value = null
+        _lastCleanSyncKey.value = null
+    }
+
+    fun triggerRefreshOwnedGames() {
+        if (!clientManager.isLoggedIn) return
+        repoScope.launch {
+            refreshOwnedGames()
+        }
+    }
 
     fun getCachedGameSummary(appId: Int): GameSummary? = _games.value.firstOrNull { it.appId == appId }
 
@@ -150,6 +196,7 @@ class SteamLibraryRepository(
             }
 
             _isRefreshing.value = true
+            _syncError.value = null
             try {
                 val customRoot = storageManager.settings.first().customRootPath
                 val downloadedDirNames = storageManager.scanDownloadedDirNames(customRoot)
@@ -157,18 +204,29 @@ class SteamLibraryRepository(
                     storageManager.isGameDownloadedInSnapshot(appId, name, downloadedDirNames)
                 }
 
-                // Phase A: Single-RPC Player.GetOwnedGames (~300ms) -> immediate library display
+                // Phase A: Single-RPC Player.GetOwnedGames -> immediate library display
                 val rpcAppIds = LinkedHashSet<Int>()
+                var rpcSucceeded = false
+                var rpcFailureReason: String? = null
                 val steamId = clientManager.currentSteamId
                 if (steamId != 0L) {
                     _syncProgress.value = LibrarySyncProgress(stage = "Fetching owned games", loaded = 0, total = 0)
-                    val ownedFromRpc = fetchOwnedGamesViaPlayerRpc(steamId, isDownloadedCheck)
-                    if (ownedFromRpc.isNotEmpty()) {
-                        AppLog.i(TAG, "Player.GetOwnedGames returned ${ownedFromRpc.size} games immediately")
-                        ownedFromRpc.forEach { rpcAppIds += it.appId }
-                        val merged = SteamLibraryMerger.mergeOwnedGames(_games.value, ownedFromRpc)
-                        _games.value = merged
-                        persistCache(merged)
+                    when (val rpcResult = fetchOwnedGamesViaPlayerRpc(steamId, isDownloadedCheck)) {
+                        is OwnedGamesRpcResult.Ok -> {
+                            rpcSucceeded = true
+                            val ownedFromRpc = rpcResult.games
+                            if (ownedFromRpc.isNotEmpty()) {
+                                AppLog.i(TAG, "Player.GetOwnedGames returned ${ownedFromRpc.size} games")
+                                ownedFromRpc.forEach { rpcAppIds += it.appId }
+                                val merged = SteamLibraryMerger.mergeOwnedGames(_games.value, ownedFromRpc)
+                                _games.value = merged
+                                persistCache(merged)
+                            }
+                        }
+
+                        is OwnedGamesRpcResult.Failed -> {
+                            rpcFailureReason = rpcResult.reason
+                        }
                     }
                 }
 
@@ -194,25 +252,44 @@ class SteamLibraryRepository(
 
                 // Phase C: Discover any additional owned/shared AppIDs from Steam licenses not returned by
                 // GetOwnedGames (e.g. family-shared or free sub packages), streaming batches live as they arrive
-                val licenses = clientManager.licenses.value
-                val packageIds = licenses.map { it.packageID }.distinct()
-                if (packageIds.isNotEmpty()) {
+                var licenses = clientManager.licenses.value
+                if (licenses.isEmpty() && rpcAppIds.isEmpty() && clientManager.isLoggedIn) {
+                    _syncProgress.value = LibrarySyncProgress(stage = "Waiting for Steam licenses", loaded = 0, total = 0)
+                    withTimeoutOrNull(LICENSE_WAIT_TIMEOUT_MS) {
+                        combine(clientManager.licenses, clientManager.connectionState) { list, conn ->
+                            list.isNotEmpty() || conn != ConnectionState.LOGGED_IN
+                        }.first { it }
+                    }
+                    licenses = clientManager.licenses.value
+                }
+                val packageTokens = LinkedHashMap<Int, Long>(licenses.size)
+                for (license in licenses) {
+                    val existing = packageTokens[license.packageID]
+                    if (existing == null || existing == 0L) {
+                        packageTokens[license.packageID] = license.accessToken
+                    }
+                }
+                val packageRequests = packageTokens.map { (pkgId, token) -> PICSRequest(pkgId, token) }
+                if (packageRequests.isNotEmpty()) {
                     val licenseAppIds = LinkedHashSet<Int>()
-                    val pkgChunks = packageIds.chunked(PACKAGE_BATCH_SIZE)
+                    val pkgChunks = packageRequests.chunked(PACKAGE_BATCH_SIZE)
                     pkgChunks.forEachIndexed { idx, chunk ->
                         if (!clientManager.isLoggedIn) return@forEachIndexed
                         _syncProgress.value =
                             LibrarySyncProgress(
                                 stage = "Scanning Steam packages",
                                 loaded = idx * PACKAGE_BATCH_SIZE,
-                                total = packageIds.size,
+                                total = packageRequests.size,
                             )
-                        runCatching {
-                            val pkgInfo = fetchProductInfo(apps = emptyList(), packages = chunk.map { PICSRequest(it) })
+                        try {
+                            val pkgInfo = fetchProductInfo(apps = emptyList(), packages = chunk)
                             for ((_, pkg) in pkgInfo.packages) {
                                 licenseAppIds.addAll(PicsMetadataParser.parsePackageAppIds(pkg.keyValues))
                             }
-                        }.onFailure { error ->
+                        } catch (error: Exception) {
+                            if (shouldAbortOnCancellation(error, kotlin.coroutines.coroutineContext.isActive)) {
+                                throw error
+                            }
                             AppLog.w(TAG, "Package batch $idx failed; continuing", error)
                         }
                     }
@@ -231,7 +308,32 @@ class SteamLibraryRepository(
                     }
                 }
 
-                persistCache(_games.value)
+                if (_games.value.isNotEmpty()) {
+                    persistCache(_games.value)
+                }
+
+                when {
+                    !clientManager.isLoggedIn -> {
+                        if (_games.value.isEmpty()) {
+                            _syncError.value =
+                                clientManager.lastInternalError
+                                    ?: clientManager.lastDisconnectReason
+                                    ?: "Steam connection dropped while syncing your library."
+                        }
+                    }
+
+                    _games.value.isEmpty() && rpcFailureReason != null -> {
+                        _syncError.value = rpcFailureReason
+                    }
+
+                    else -> {
+                        _syncError.value = null
+                        if (steamId != 0L && (rpcSucceeded || _games.value.isNotEmpty() || licenses.isNotEmpty())) {
+                            _lastCleanSyncKey.value =
+                                LibrarySyncKey(steamId = steamId, hasLicenses = licenses.isNotEmpty())
+                        }
+                    }
+                }
                 _games.value
             } finally {
                 _syncProgress.value = null
@@ -252,11 +354,15 @@ class SteamLibraryRepository(
             if (!clientManager.isLoggedIn) break
             _syncProgress.value = LibrarySyncProgress(stage = stageLabel, loaded = processed, total = total)
             val batchDetails =
-                runCatching {
+                try {
                     fetchAppDetailsBatch(chunk)
-                }.onFailure { error ->
+                } catch (error: Exception) {
+                    if (shouldAbortOnCancellation(error, kotlin.coroutines.coroutineContext.isActive)) {
+                        throw error
+                    }
                     AppLog.w(TAG, "PICS app batch failed (size=${chunk.size}); continuing", error)
-                }.getOrDefault(emptyList())
+                    emptyList()
+                }
 
             if (batchDetails.isNotEmpty()) {
                 synchronized(detailsCache) {
@@ -297,12 +403,20 @@ class SteamLibraryRepository(
             }
             AppLog.i(TAG, "Fetching PICS product info for AppID $appId")
             val accessToken =
-                runCatching {
-                    clientManager.apps
-                        .picsGetAccessTokens(appId)
-                        .await()
-                        .appTokens[appId] ?: 0L
-                }.getOrDefault(0L)
+                try {
+                    withTimeout(PICS_TIMEOUT_MS) {
+                        clientManager.apps
+                            .picsGetAccessTokens(appId)
+                            .apply { timeout = PICS_TIMEOUT_MS }
+                            .await()
+                            .appTokens[appId] ?: 0L
+                    }
+                } catch (error: Exception) {
+                    if (shouldAbortOnCancellation(error, kotlin.coroutines.coroutineContext.isActive)) {
+                        throw error
+                    }
+                    0L
+                }
             val callback =
                 fetchProductInfo(
                     apps = listOf(PICSRequest(appId, accessToken)),
@@ -493,55 +607,124 @@ class SteamLibraryRepository(
                 }
         }
 
+    private sealed class OwnedGamesRpcResult {
+        data class Ok(
+            val games: List<GameSummary>,
+        ) : OwnedGamesRpcResult()
+
+        data class Failed(
+            val reason: String,
+        ) : OwnedGamesRpcResult()
+    }
+
     private suspend fun fetchOwnedGamesViaPlayerRpc(
         steamId: Long,
         isDownloadedLookup: (appId: Int, name: String) -> Boolean,
-    ): List<GameSummary> =
-        runCatching {
+    ): OwnedGamesRpcResult {
+        val fullResult =
+            executeOwnedGamesRpc(
+                steamId = steamId,
+                includeAppInfo = true,
+                isDownloadedLookup = isDownloadedLookup,
+            )
+        if (fullResult is OwnedGamesRpcResult.Ok || !clientManager.isLoggedIn) {
+            return fullResult
+        }
+        AppLog.w(
+            TAG,
+            "Player.GetOwnedGames (full) failed (${(fullResult as OwnedGamesRpcResult.Failed).reason}); " +
+                "retrying compact payload without appinfo",
+        )
+        _syncProgress.value = LibrarySyncProgress(stage = "Retrying compact library list", loaded = 0, total = 0)
+        return executeOwnedGamesRpc(
+            steamId = steamId,
+            includeAppInfo = false,
+            isDownloadedLookup = isDownloadedLookup,
+        )
+    }
+
+    private suspend fun executeOwnedGamesRpc(
+        steamId: Long,
+        includeAppInfo: Boolean,
+        isDownloadedLookup: (appId: Int, name: String) -> Boolean,
+    ): OwnedGamesRpcResult =
+        try {
             val request =
                 CPlayer_GetOwnedGames_Request
                     .newBuilder()
                     .setSteamid(steamId)
-                    .setIncludeAppinfo(true)
+                    .setIncludeAppinfo(includeAppInfo)
                     .setIncludePlayedFreeGames(true)
                     .setIncludeFreeSub(true)
                     .setSkipUnvettedApps(false)
                     .build()
+            val rpcJob =
+                clientManager.playerService
+                    .getOwnedGames(request)
+                    .apply { timeout = RPC_TIMEOUT_MS }
             val response =
                 withTimeout(RPC_TIMEOUT_MS) {
-                    clientManager.playerService
-                        .getOwnedGames(request)
-                        .toFuture()
-                        .await()
+                    rpcJob.toFuture().await()
                 }
             if (response.result != EResult.OK) {
-                AppLog.w(TAG, "Player.GetOwnedGames returned ${response.result}; will fall back to PICS")
-                return emptyList()
+                val reason = "Steam returned ${response.result} for owned games."
+                AppLog.w(TAG, "$reason (includeAppInfo=$includeAppInfo); will fall back to PICS")
+                OwnedGamesRpcResult.Failed(reason)
+            } else {
+                val games =
+                    response.body.gamesList.mapNotNull { game ->
+                        val appId = game.appid
+                        if (appId <= 0) return@mapNotNull null
+                        val name = game.name?.takeIf { it.isNotBlank() } ?: "App $appId"
+                        GameSummary(
+                            appId = appId,
+                            name = name,
+                            isDownloaded = isDownloadedLookup(appId, name),
+                            lastPlayedEpochSec = game.rtimeLastPlayed.toLong().coerceAtLeast(0L),
+                            playtimeMinutes = game.playtimeForever.coerceAtLeast(0),
+                        )
+                    }
+                OwnedGamesRpcResult.Ok(games)
             }
-            response.body.gamesList.mapNotNull { game ->
-                val appId = game.appid
-                if (appId <= 0) return@mapNotNull null
-                val name = game.name?.takeIf { it.isNotBlank() } ?: "App $appId"
-                GameSummary(
-                    appId = appId,
-                    name = name,
-                    isDownloaded = isDownloadedLookup(appId, name),
-                    lastPlayedEpochSec = game.rtimeLastPlayed.toLong().coerceAtLeast(0L),
-                    playtimeMinutes = game.playtimeForever.coerceAtLeast(0),
-                )
+        } catch (error: Exception) {
+            if (shouldAbortOnCancellation(error, kotlin.coroutines.coroutineContext.isActive)) {
+                throw error
             }
-        }.onFailure { error ->
-            AppLog.w(TAG, "Player.GetOwnedGames RPC failed; falling back to license scan", error)
-        }.getOrDefault(emptyList())
+            val reason =
+                when (error) {
+                    is TimeoutCancellationException -> {
+                        "Fetching owned games timed out after ${RPC_TIMEOUT_MS / 1_000L}s."
+                    }
+
+                    is CancellationException -> {
+                        clientManager.lastDisconnectReason
+                            ?: "Steam connection interrupted while fetching owned games."
+                    }
+
+                    else -> {
+                        "Owned games request failed (${error::class.simpleName}: ${error.message ?: "unknown"})."
+                    }
+                }
+            AppLog.w(TAG, "Player.GetOwnedGames RPC failed (includeAppInfo=$includeAppInfo): $reason", error)
+            OwnedGamesRpcResult.Failed(reason)
+        }
 
     private suspend fun fetchAppDetailsBatch(appIds: List<Int>): List<GameDetails> {
         val tokenMap =
-            runCatching {
-                clientManager.apps
-                    .picsGetAccessTokens(appIds, emptyList())
-                    .await()
-                    .appTokens
-            }.getOrDefault(emptyMap())
+            try {
+                withTimeout(PICS_TIMEOUT_MS) {
+                    clientManager.apps
+                        .picsGetAccessTokens(appIds, emptyList())
+                        .apply { timeout = PICS_TIMEOUT_MS }
+                        .await()
+                        .appTokens
+                }
+            } catch (error: Exception) {
+                if (shouldAbortOnCancellation(error, kotlin.coroutines.coroutineContext.isActive)) {
+                    throw error
+                }
+                emptyMap()
+            }
         val requests = appIds.map { id -> PICSRequest(id, tokenMap[id] ?: 0L) }
         val appInfo = fetchProductInfo(apps = requests, packages = emptyList())
         return appInfo.apps.map { (appId, app) ->
@@ -581,23 +764,59 @@ class SteamLibraryRepository(
         apps: List<PICSRequest>,
         packages: List<PICSRequest>,
     ): PicsBatchResult {
+        val stateLock = Any()
+        var targetJobId: JobID? = null
+        val buffered = ArrayList<PICSProductInfoCallback>()
         val mergedApps = LinkedHashMap<Int, PICSProductInfo>()
         val mergedPackages = LinkedHashMap<Int, PICSProductInfo>()
         val done = CompletableDeferred<PicsBatchResult>()
 
-        val targetJobId = clientManager.apps.picsGetProductInfo(apps, packages).jobID
+        fun processCallbackLocked(callback: PICSProductInfoCallback) {
+            if (callback.jobID != targetJobId) return
+            mergedApps.putAll(callback.apps)
+            mergedPackages.putAll(callback.packages)
+            if (!callback.isResponsePending && !done.isCompleted) {
+                done.complete(PicsBatchResult(apps = mergedApps.toMap(), packages = mergedPackages.toMap()))
+            }
+        }
+
         val subscription =
             clientManager.callbackManager.subscribe(PICSProductInfoCallback::class.java) { callback ->
-                if (callback.jobID != targetJobId) return@subscribe
-                mergedApps.putAll(callback.apps)
-                mergedPackages.putAll(callback.packages)
-                if (!callback.isResponsePending && !done.isCompleted) {
-                    done.complete(PicsBatchResult(apps = mergedApps.toMap(), packages = mergedPackages.toMap()))
+                synchronized(stateLock) {
+                    if (targetJobId == null) {
+                        buffered.add(callback)
+                    } else {
+                        processCallbackLocked(callback)
+                    }
                 }
             }
 
-        return try {
-            withTimeout(PICS_TIMEOUT_MS) { done.await() }
+        try {
+            val requestJob =
+                clientManager.apps
+                    .picsGetProductInfo(apps, packages)
+                    .apply { timeout = PICS_TIMEOUT_MS }
+            synchronized(stateLock) {
+                targetJobId = requestJob.jobID
+                for (callback in buffered) {
+                    processCallbackLocked(callback)
+                }
+                buffered.clear()
+            }
+            return withTimeout(PICS_TIMEOUT_MS) {
+                coroutineScope {
+                    val disconnectWatcher =
+                        launch {
+                            clientManager.connectionState.first { it != ConnectionState.LOGGED_IN }
+                            done.cancel(CancellationException("Steam disconnected during PICS request"))
+                        }
+                    try {
+                        done.await()
+                    } finally {
+                        disconnectWatcher.cancel()
+                    }
+                }
+            }
         } finally {
             subscription.close()
         }

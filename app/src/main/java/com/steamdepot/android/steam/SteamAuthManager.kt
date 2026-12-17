@@ -24,6 +24,7 @@ import `in`.dragonbra.javasteam.steam.steamclient.callbacks.DisconnectedCallback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -43,6 +44,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToLong
 
@@ -86,7 +88,7 @@ class SteamAuthManager(
 ) {
     companion object {
         private const val TAG = "SteamAuth"
-        private const val CONNECT_TIMEOUT_MS = 25_000L
+        private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val SINGLE_POLL_TIMEOUT_MS = 10_000L
         private const val OVERALL_POLL_DEADLINE_MS = 180_000L
         private const val MAX_SILENT_RECONNECT_ATTEMPTS = 8
@@ -96,10 +98,21 @@ class SteamAuthManager(
     private val _authState = MutableStateFlow<AuthState>(AuthState.Idle)
     val authState: StateFlow<AuthState> = _authState.asStateFlow()
 
+    private val _isReconnecting = MutableStateFlow(false)
+    val isReconnecting: StateFlow<Boolean> = _isReconnecting.asStateFlow()
+
+    private val _reconnectAttempt = MutableStateFlow(0)
+    val reconnectAttempt: StateFlow<Int> = _reconnectAttempt.asStateFlow()
+
+    private val _lastConnectionError = MutableStateFlow<String?>(null)
+    val lastConnectionError: StateFlow<String?> = _lastConnectionError.asStateFlow()
+
     private val pendingLogOn = AtomicReference<CompletableDeferred<LoggedOnCallback>?>(null)
     private val pendingGuardCode = AtomicReference<CompletableDeferred<String>?>(null)
     private val pendingSwitchToCode = AtomicReference<CompletableDeferred<Unit>?>(null)
     private val wakePollSignal = Channel<Unit>(Channel.CONFLATED)
+    private val suppressAutoReconnect = AtomicBoolean(false)
+    private val logOnInFlight = AtomicBoolean(false)
 
     @Volatile
     private var activeAuthJob: Job? = null
@@ -118,21 +131,93 @@ class SteamAuthManager(
             clientManager.onConnected()
         }
         cb.subscribe(DisconnectedCallback::class.java) { callback ->
-            AppLog.i(TAG, "Steam CM disconnected (userInitiated=${callback.isUserInitiated})")
-            clientManager.onDisconnected(callback.isUserInitiated)
+            val classification = clientManager.onDisconnected(callback.isUserInitiated)
+            logOnInFlight.set(false)
+            AppLog.i(TAG, "Steam CM disconnected (userInitiated=${callback.isUserInitiated}, class=$classification)")
             pendingLogOn.getAndSet(null)?.cancel()
             // Wake active poll loop so it immediately detects the drop and reconnects
             wakePollSignal.trySend(Unit)
-            if (_authState.value is AuthState.LoggedIn && !callback.isUserInitiated) {
-                AppLog.w(TAG, "Lost Steam CM session; scheduling silent background reconnect")
-                scheduleSilentReconnect()
+            if (_authState.value is AuthState.LoggedIn &&
+                clientManager.connectionState.value == ConnectionState.DISCONNECTED
+            ) {
+                when (classification) {
+                    DisconnectClassification.LOCAL_REQUEST -> {
+                        Unit
+                    }
+
+                    DisconnectClassification.INTERNAL_CLIENT_ERROR -> {
+                        val reason = clientManager.lastInternalError ?: clientManager.lastDisconnectReason
+                        val msg =
+                            if (!reason.isNullOrBlank()) {
+                                "Steam client disconnected unexpectedly: $reason"
+                            } else {
+                                "Steam client disconnected unexpectedly."
+                            }
+                        _lastConnectionError.value = msg
+                        AppLog.e(TAG, "$msg (auto-reconnect paused)")
+                    }
+
+                    DisconnectClassification.NETWORK_OR_SERVER -> {
+                        if (!suppressAutoReconnect.get()) {
+                            clientManager.lastDisconnectReason?.let { _lastConnectionError.value = it }
+                            AppLog.w(TAG, "Lost Steam CM session; scheduling silent background reconnect")
+                            scheduleSilentReconnect()
+                        }
+                    }
+                }
             }
         }
         cb.subscribe(LoggedOnCallback::class.java) { callback ->
-            pendingLogOn.getAndSet(null)?.complete(callback)
+            logOnInFlight.set(false)
+            val waiter = pendingLogOn.getAndSet(null)
+            if (waiter != null) {
+                waiter.complete(callback)
+            } else if (callback.result == EResult.OK) {
+                val current = _authState.value
+                val steamId =
+                    callback.clientSteamID?.convertToUInt64()
+                        ?: (current as? AuthState.LoggedIn)?.steamId
+                        ?: 0L
+                if (current is AuthState.LoggedIn && clientManager.onLoggedIn(steamId)) {
+                    AppLog.i(TAG, "Reconciled in-flight Steam LogOn (steamId=$steamId)")
+                    _lastConnectionError.value = null
+                    suppressAutoReconnect.set(false)
+                }
+            }
         }
         cb.subscribe(LoggedOffCallback::class.java) { callback ->
-            AppLog.w(TAG, "Logged off by Steam: ${callback.result}")
+            logOnInFlight.set(false)
+            pendingLogOn.getAndSet(null)?.cancel()
+            val label = formatLogOnResult(callback.result)
+            AppLog.w(TAG, "Logged off by Steam: $label")
+            clientManager.onLoggedOff("Logged off by Steam ($label)")
+            when (classifyLogOnResult(callback.result)) {
+                LogOnFailureKind.SESSION_REPLACED -> {
+                    suppressAutoReconnect.set(true)
+                    cancelSilentReconnect()
+                    _lastConnectionError.value =
+                        "Disconnected because this account signed in elsewhere ($label)."
+                }
+
+                LogOnFailureKind.TERMINAL_AUTH -> {
+                    suppressAutoReconnect.set(true)
+                    cancelSilentReconnect()
+                    sessionStore.clearSessionHintSync()
+                    _lastConnectionError.value = null
+                    _authState.value = AuthState.Error("Steam session expired ($label). Please sign in again.")
+                    scope.launch { sessionStore.clearSession() }
+                }
+
+                LogOnFailureKind.INVALID_PARAM,
+                LogOnFailureKind.RETRYABLE,
+                -> {
+                    if (_authState.value is AuthState.LoggedIn && !suppressAutoReconnect.get()) {
+                        _lastConnectionError.value = "Disconnected by Steam ($label)."
+                        clientManager.markCurrentEndpointBad()
+                        scheduleSilentReconnect()
+                    }
+                }
+            }
         }
         cb.subscribe(LicenseListCallback::class.java) { callback ->
             AppLog.i(TAG, "Received ${callback.licenseList.size} Steam licenses")
@@ -153,6 +238,8 @@ class SteamAuthManager(
     }
 
     fun startQrLogin() {
+        suppressAutoReconnect.set(false)
+        _lastConnectionError.value = null
         cancelActiveAttempt()
         activeAuthJob =
             scope.launch {
@@ -169,6 +256,8 @@ class SteamAuthManager(
             _authState.value = AuthState.Error("Enter both your Steam account name and password.")
             return
         }
+        suppressAutoReconnect.set(false)
+        _lastConnectionError.value = null
         cancelActiveAttempt()
         activeAuthJob =
             scope.launch {
@@ -178,28 +267,64 @@ class SteamAuthManager(
 
     fun resumeSavedSession(silent: Boolean = false) {
         if (clientManager.isLoggedIn) return
-        if (silent && (activeAuthJob?.isActive == true || silentReconnectJob?.isActive == true)) {
-            AppLog.d(TAG, "Silent session resume skipped: auth or reconnect already in progress")
+        if (!silent) {
+            suppressAutoReconnect.set(false)
+        }
+        if (silent &&
+            (activeAuthJob?.isActive == true || silentReconnectJob?.isActive == true || suppressAutoReconnect.get())
+        ) {
+            AppLog.d(TAG, "Silent session resume skipped: auth/reconnect active or paused")
+            return
+        }
+        // Preserve AuthState.LoggedIn when simply reconnecting a dropped CM transport so the UI
+        // never flashes back to '?' or 'Not signed in' on transient disconnects.
+        if (_authState.value is AuthState.LoggedIn) {
+            if (!silent) {
+                cancelSilentReconnect()
+            }
+            scheduleSilentReconnect(immediateFirstAttempt = !silent)
             return
         }
         cancelActiveAttempt()
         activeAuthJob =
             scope.launch {
-                val saved = sessionStore.loadSession()
-                if (saved == null) {
-                    if (!silent) _authState.value = AuthState.Idle
-                    return@launch
+                try {
+                    val saved = sessionStore.loadSession()
+                    if (saved == null) {
+                        sessionStore.clearSession()
+                        _lastConnectionError.value = null
+                        _authState.value =
+                            if (silent) {
+                                AuthState.Idle
+                            } else {
+                                AuthState.Error("Saved Steam session could not be restored. Please sign in again.")
+                            }
+                        return@launch
+                    }
+                    _lastConnectionError.value = null
+                    _authState.value = AuthState.Connecting
+                    if (!ensureFreshUnauthenticatedConnection(setErrorState = false)) {
+                        if (_authState.value !is AuthState.LoggedIn) {
+                            _authState.value = AuthState.Idle
+                        }
+                        return@launch
+                    }
+                    completeLogOn(
+                        username = saved.username,
+                        refreshToken = saved.refreshToken,
+                        guardData = saved.guardData,
+                        clearSavedOnInvalidParam = true,
+                        transientErrorResetsToIdle = true,
+                    )
+                } catch (e: Exception) {
+                    if (shouldAbortOnCancellation(e, kotlin.coroutines.coroutineContext.isActive)) throw e
+                    val msg = formatTransientError(e)
+                    AppLog.w(TAG, "Saved session resume failed: $msg", e)
+                    _lastConnectionError.value = msg
+                    if (_authState.value !is AuthState.LoggedIn) {
+                        _authState.value = AuthState.Idle
+                    }
                 }
-                _authState.value = AuthState.Connecting
-                if (!ensureConnected()) {
-                    if (silent) _authState.value = AuthState.Idle
-                    return@launch
-                }
-                completeLogOn(
-                    username = saved.username,
-                    refreshToken = saved.refreshToken,
-                    guardData = saved.guardData,
-                )
             }
     }
 
@@ -223,11 +348,20 @@ class SteamAuthManager(
             wakePollSignal.trySend(Unit)
             return
         }
-        if (current is AuthState.LoggedIn && !clientManager.isLoggedIn) {
+        if (current is AuthState.LoggedIn &&
+            !clientManager.isLoggedIn &&
+            !suppressAutoReconnect.get() &&
+            clientManager.lastInternalError == null
+        ) {
             AppLog.i(TAG, "App resumed while Steam CM disconnected; triggering silent reconnect")
             scheduleSilentReconnect()
-        } else if (current is AuthState.Idle && !clientManager.isLoggedIn && sessionStore.hasSavedSessionSync()) {
-            AppLog.i(TAG, "App resumed with saved session while idle; resuming Steam session")
+        } else if (
+            (current is AuthState.Idle || current is AuthState.Error) &&
+            !clientManager.isLoggedIn &&
+            !suppressAutoReconnect.get() &&
+            sessionStore.hasSavedSessionSync()
+        ) {
+            AppLog.i(TAG, "App resumed with saved session while ${current::class.simpleName}; resuming Steam session")
             resumeSavedSession(silent = true)
         }
     }
@@ -237,9 +371,15 @@ class SteamAuthManager(
         wakePollSignal.trySend(Unit)
     }
 
-    fun cancelActiveAttempt() {
+    private fun cancelSilentReconnect() {
         silentReconnectJob?.cancel()
         silentReconnectJob = null
+        _isReconnecting.value = false
+        _reconnectAttempt.value = 0
+    }
+
+    fun cancelActiveAttempt() {
+        cancelSilentReconnect()
         activeAuthJob?.cancel()
         activeAuthJob = null
         pendingGuardCode.getAndSet(null)?.cancel()
@@ -250,70 +390,138 @@ class SteamAuthManager(
         }
     }
 
-    private fun scheduleSilentReconnect() {
+    private fun scheduleSilentReconnect(immediateFirstAttempt: Boolean = false) {
         if (silentReconnectJob?.isActive == true) return
-        silentReconnectJob =
-            scope.launch {
-                val saved = sessionStore.loadSession() ?: return@launch
-                for (attempt in 1..MAX_SILENT_RECONNECT_ATTEMPTS) {
-                    if (_authState.value !is AuthState.LoggedIn || clientManager.isLoggedIn) {
+        _isReconnecting.value = true
+        lateinit var launchedJob: Job
+        launchedJob =
+            scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val saved = sessionStore.loadSession()
+                    if (saved == null) {
+                        sessionStore.clearSession()
+                        _lastConnectionError.value = null
+                        _authState.value =
+                            AuthState.Error("Saved Steam session could not be restored. Please sign in again.")
                         return@launch
                     }
-                    val backoffMs = minOf(10_000L, 1_500L + attempt * 1_250L)
-                    delay(backoffMs)
-                    if (_authState.value !is AuthState.LoggedIn || clientManager.isLoggedIn) {
-                        return@launch
-                    }
-                    if (!hasInternetConnection()) {
-                        AppLog.d(TAG, "Silent CM reconnect attempt $attempt deferred (no network)")
-                        continue
-                    }
-                    try {
-                        AppLog.i(TAG, "Silent CM reconnect attempt $attempt/$MAX_SILENT_RECONNECT_ATTEMPTS")
-                        clientManager.forceReconnect(CONNECT_TIMEOUT_MS)
-                        val deferred = CompletableDeferred<LoggedOnCallback>()
-                        pendingLogOn.set(deferred)
-                        val details =
-                            LogOnDetails().apply {
-                                this.username = saved.username
-                                this.accessToken = saved.refreshToken
-                                this.shouldRememberPassword = true
-                            }
-                        clientManager.user.logOn(details)
-                        val callback =
-                            try {
-                                withTimeout(CONNECT_TIMEOUT_MS) { deferred.await() }
-                            } finally {
-                                pendingLogOn.compareAndSet(deferred, null)
-                            }
-                        if (callback.result == EResult.OK) {
-                            val steamId = callback.clientSteamID?.convertToUInt64() ?: saved.steamId
-                            clientManager.onLoggedIn(steamId)
-                            AppLog.i(TAG, "Silent CM reconnect succeeded (steamId=$steamId)")
+                    var lastFailureMessage: String? = null
+                    var invalidParamCount = 0
+                    for (attempt in 1..MAX_SILENT_RECONNECT_ATTEMPTS) {
+                        if (_authState.value !is AuthState.LoggedIn || clientManager.isLoggedIn) {
                             return@launch
                         }
-                        AppLog.w(TAG, "Silent CM LogOn returned ${callback.result}")
-                        if (
-                            callback.result == EResult.InvalidPassword ||
-                            callback.result == EResult.Expired ||
-                            callback.result == EResult.Revoked
-                        ) {
-                            sessionStore.clearSession()
-                            _authState.value =
-                                AuthState.Error("Steam session expired (${callback.result}). Please sign in again.")
+                        _reconnectAttempt.value = attempt
+                        if (!(attempt == 1 && immediateFirstAttempt)) {
+                            val backoffMs = minOf(10_000L, 1_500L + attempt * 1_250L)
+                            delay(backoffMs)
+                        }
+                        if (_authState.value !is AuthState.LoggedIn || clientManager.isLoggedIn) {
                             return@launch
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        AppLog.w(TAG, "Silent CM reconnect attempt $attempt failed", e)
+                        if (!hasInternetConnection()) {
+                            lastFailureMessage = "No active internet connection detected."
+                            AppLog.d(TAG, "Silent CM reconnect attempt $attempt deferred (no network)")
+                            continue
+                        }
+                        try {
+                            AppLog.i(TAG, "Silent CM reconnect attempt $attempt/$MAX_SILENT_RECONNECT_ATTEMPTS")
+                            clientManager.forceReconnect(
+                                timeoutMs = CONNECT_TIMEOUT_MS,
+                                markCurrentBad = attempt > 1 || lastFailureMessage != null,
+                            )
+                            val callback = sendLogOnAndAwait(saved.username, saved.refreshToken)
+                            if (callback.result == EResult.OK) {
+                                val steamId = callback.clientSteamID?.convertToUInt64() ?: saved.steamId
+                                if (clientManager.onLoggedIn(steamId)) {
+                                    _lastConnectionError.value = null
+                                    suppressAutoReconnect.set(false)
+                                    AppLog.i(TAG, "Silent CM reconnect succeeded (steamId=$steamId)")
+                                    return@launch
+                                }
+                                val internalError = clientManager.lastInternalError
+                                if (!internalError.isNullOrBlank()) {
+                                    _lastConnectionError.value =
+                                        "Steam client disconnected unexpectedly: $internalError"
+                                    return@launch
+                                }
+                                lastFailureMessage =
+                                    clientManager.lastDisconnectReason
+                                        ?: "Steam connection dropped right after sign-in."
+                                continue
+                            }
+                            val label = formatLogOnResult(callback.result, callback.extendedResult)
+                            AppLog.w(TAG, "Silent CM LogOn returned $label")
+                            when (classifyLogOnResult(callback.result)) {
+                                LogOnFailureKind.TERMINAL_AUTH -> {
+                                    sessionStore.clearSession()
+                                    _lastConnectionError.value = null
+                                    _authState.value =
+                                        AuthState.Error("Steam session expired ($label). Please sign in again.")
+                                    return@launch
+                                }
+
+                                LogOnFailureKind.SESSION_REPLACED -> {
+                                    suppressAutoReconnect.set(true)
+                                    _lastConnectionError.value =
+                                        "Disconnected because this account signed in elsewhere ($label)."
+                                    return@launch
+                                }
+
+                                LogOnFailureKind.INVALID_PARAM -> {
+                                    invalidParamCount += 1
+                                    lastFailureMessage = "Steam rejected sign-in ($label)."
+                                    clientManager.markCurrentEndpointBad()
+                                    if (invalidParamCount >= 2) {
+                                        sessionStore.clearSession()
+                                        _lastConnectionError.value = null
+                                        _authState.value =
+                                            AuthState.Error("Steam rejected sign-in ($label). Please sign in again.")
+                                        return@launch
+                                    }
+                                }
+
+                                LogOnFailureKind.RETRYABLE -> {
+                                    lastFailureMessage = "Steam sign-in failed ($label)."
+                                    clientManager.markCurrentEndpointBad()
+                                }
+                            }
+                        } catch (e: Exception) {
+                            if (shouldAbortOnCancellation(e, kotlin.coroutines.coroutineContext.isActive)) throw e
+                            lastFailureMessage = formatTransientError(e)
+                            AppLog.w(TAG, "Silent CM reconnect attempt $attempt failed: $lastFailureMessage", e)
+                            clientManager.markCurrentEndpointBad()
+                            val internalError = clientManager.lastInternalError
+                            if (!internalError.isNullOrBlank()) {
+                                _lastConnectionError.value =
+                                    "Steam client disconnected unexpectedly: $internalError"
+                                return@launch
+                            }
+                        }
+                    }
+                    if (!clientManager.isLoggedIn && _authState.value is AuthState.LoggedIn) {
+                        _lastConnectionError.value =
+                            lastFailureMessage
+                                ?: clientManager.lastDisconnectReason
+                                ?: "Could not reconnect to Steam after $MAX_SILENT_RECONNECT_ATTEMPTS attempts."
+                    }
+                    AppLog.w(TAG, "Exhausted $MAX_SILENT_RECONNECT_ATTEMPTS silent CM reconnect attempts")
+                } finally {
+                    if (silentReconnectJob === launchedJob) {
+                        silentReconnectJob = null
+                        _isReconnecting.value = false
+                        _reconnectAttempt.value = 0
                     }
                 }
-                AppLog.w(TAG, "Exhausted $MAX_SILENT_RECONNECT_ATTEMPTS silent CM reconnect attempts")
             }
+        silentReconnectJob = launchedJob
+        launchedJob.start()
     }
 
     fun signOut() {
+        suppressAutoReconnect.set(false)
+        logOnInFlight.set(false)
+        _lastConnectionError.value = null
         cancelActiveAttempt()
         clientManager.disconnect()
         clientManager.updateLicenses(emptyList())
@@ -326,7 +534,7 @@ class SteamAuthManager(
 
     private suspend fun runQrLoginFlow() {
         _authState.value = AuthState.Connecting
-        if (!ensureConnected()) return
+        if (!ensureFreshUnauthenticatedConnection()) return
 
         var qrSession: QrAuthSession? = null
         try {
@@ -372,6 +580,9 @@ class SteamAuthManager(
                 refreshToken = pollResult.refreshToken,
                 guardData = pollResult.newGuardData,
             )
+        } catch (e: TimeoutCancellationException) {
+            AppLog.w(TAG, "QR login timed out", e)
+            _authState.value = AuthState.Error("QR login timed out contacting Steam. Please try again.")
         } catch (_: CancellationException) {
             // Cancelled cleanly
         } catch (e: AuthenticationException) {
@@ -390,7 +601,7 @@ class SteamAuthManager(
         password: String,
     ) {
         _authState.value = AuthState.Connecting
-        if (!ensureConnected()) return
+        if (!ensureFreshUnauthenticatedConnection()) return
 
         try {
             _authState.value = AuthState.Authenticating
@@ -426,6 +637,9 @@ class SteamAuthManager(
                 refreshToken = pollResult.refreshToken,
                 guardData = pollResult.newGuardData ?: savedGuard,
             )
+        } catch (e: TimeoutCancellationException) {
+            AppLog.w(TAG, "Credentials login timed out", e)
+            _authState.value = AuthState.Error("Sign-in timed out contacting Steam. Please try again.")
         } catch (_: CancellationException) {
             // Cancelled cleanly
         } catch (e: AuthenticationException) {
@@ -620,7 +834,7 @@ class SteamAuthManager(
                 // Socket likely frozen/dropped while app was backgrounded on mobile — rebuild CM socket!
                 AppLog.w(TAG, "Auth poll timed out after ${SINGLE_POLL_TIMEOUT_MS}ms; rebuilding CM connection")
                 onReconnecting()
-                runCatching { clientManager.forceReconnect(CONNECT_TIMEOUT_MS) }
+                runCatching { clientManager.forceReconnect(CONNECT_TIMEOUT_MS, markCurrentBad = true) }
                 shouldDelay = false
             } catch (e: AuthenticationException) {
                 throw e
@@ -629,12 +843,12 @@ class SteamAuthManager(
                 if (!kotlin.coroutines.coroutineContext.isActive) throw e
                 AppLog.w(TAG, "Auth poll future cancelled by disconnect; reconnecting CM")
                 onReconnecting()
-                runCatching { clientManager.forceReconnect(CONNECT_TIMEOUT_MS) }
+                runCatching { clientManager.forceReconnect(CONNECT_TIMEOUT_MS, markCurrentBad = true) }
                 shouldDelay = false
             } catch (e: Exception) {
                 AppLog.w(TAG, "Transient auth poll error; will reconnect CM and retry", e)
                 onReconnecting()
-                runCatching { clientManager.forceReconnect(CONNECT_TIMEOUT_MS) }
+                runCatching { clientManager.forceReconnect(CONNECT_TIMEOUT_MS, markCurrentBad = true) }
                 shouldDelay = false
             } finally {
                 pollScope.cancel()
@@ -643,96 +857,233 @@ class SteamAuthManager(
         throw CancellationException("Auth polling cancelled")
     }
 
+    private fun buildLogOnDetails(
+        username: String,
+        refreshToken: String,
+    ): LogOnDetails =
+        LogOnDetails().apply {
+            this.username = username
+            this.accessToken = refreshToken
+            this.shouldRememberPassword = true
+            this.loginID = sessionStore.getOrCreateLoginId()
+            this.machineName = context.getString(R.string.steam_device_name)
+        }
+
+    private suspend fun sendLogOnAndAwait(
+        username: String,
+        refreshToken: String,
+    ): LoggedOnCallback {
+        val deferred = CompletableDeferred<LoggedOnCallback>()
+        pendingLogOn.set(deferred)
+        val details = buildLogOnDetails(username, refreshToken)
+        logOnInFlight.set(true)
+        AppLog.i(TAG, "Sending Steam LogOn for ${username.take(2)}*** (loginID=${details.loginID})")
+        try {
+            clientManager.user.logOn(details)
+        } catch (e: Exception) {
+            logOnInFlight.set(false)
+            pendingLogOn.compareAndSet(deferred, null)
+            throw e
+        }
+        return try {
+            withTimeout(CONNECT_TIMEOUT_MS) { deferred.await() }
+        } finally {
+            pendingLogOn.compareAndSet(deferred, null)
+        }
+    }
+
     private suspend fun completeLogOn(
         username: String,
         refreshToken: String,
         guardData: String?,
+        clearSavedOnInvalidParam: Boolean = false,
+        transientErrorResetsToIdle: Boolean = false,
     ) {
         _authState.value = AuthState.Authenticating
 
-        var lastCallback: LoggedOnCallback? = null
         for (attempt in 1..2) {
-            if (!clientManager.isConnected) {
-                AppLog.w(TAG, "CM disconnected before logOn (attempt $attempt); reconnecting...")
-                clientManager.forceReconnect(CONNECT_TIMEOUT_MS)
+            if (!clientManager.isConnected || clientManager.hasActiveSession || logOnInFlight.get()) {
+                AppLog.w(TAG, "Rebuilding fresh unauthenticated CM socket before logOn (attempt $attempt)")
+                clientManager.forceReconnect(CONNECT_TIMEOUT_MS, markCurrentBad = attempt > 1)
             }
 
-            val deferred = CompletableDeferred<LoggedOnCallback>()
-            pendingLogOn.set(deferred)
-            val details =
-                LogOnDetails().apply {
-                    this.username = username
-                    this.accessToken = refreshToken
-                    this.shouldRememberPassword = true
+            val callback =
+                try {
+                    sendLogOnAndAwait(username, refreshToken)
+                } catch (e: Exception) {
+                    if (shouldAbortOnCancellation(e, kotlin.coroutines.coroutineContext.isActive) || attempt == 2) {
+                        throw e
+                    }
+                    AppLog.w(TAG, "LogOn interrupted (attempt $attempt); reconnecting to a fresh CM and retrying", e)
+                    clientManager.forceReconnect(CONNECT_TIMEOUT_MS, markCurrentBad = true)
+                    continue
                 }
-            AppLog.i(TAG, "Sending Steam LogOn (attempt $attempt) for ${username.take(2)}***")
-            clientManager.user.logOn(details)
 
-            try {
-                lastCallback = withTimeout(CONNECT_TIMEOUT_MS) { deferred.await() }
-                break
-            } catch (e: CancellationException) {
-                if (!kotlin.coroutines.coroutineContext.isActive || attempt == 2) throw e
-                AppLog.w(TAG, "LogOn interrupted by CM disconnect; reconnecting and retrying once")
-                clientManager.forceReconnect(CONNECT_TIMEOUT_MS)
-            } finally {
-                pendingLogOn.compareAndSet(deferred, null)
+            if (callback.result == EResult.OK) {
+                val steamId = callback.clientSteamID?.convertToUInt64() ?: 0L
+                val stillConnected = clientManager.onLoggedIn(steamId)
+                sessionStore.saveSession(
+                    SavedSteamSession(
+                        username = username,
+                        refreshToken = refreshToken,
+                        steamId = steamId,
+                        guardData = guardData,
+                    ),
+                )
+                suppressAutoReconnect.set(false)
+                AppLog.i(TAG, "Logged into Steam as ${username.take(2)}*** (steamId=$steamId, connected=$stillConnected)")
+                _authState.value = AuthState.LoggedIn(username = username, steamId = steamId)
+                if (stillConnected) {
+                    _lastConnectionError.value = null
+                } else {
+                    val internalError = clientManager.lastInternalError
+                    _lastConnectionError.value =
+                        if (!internalError.isNullOrBlank()) {
+                            "Steam client disconnected unexpectedly: $internalError"
+                        } else {
+                            clientManager.lastDisconnectReason
+                                ?: "Steam connection dropped right after sign-in."
+                        }
+                    if (internalError.isNullOrBlank() && !suppressAutoReconnect.get()) {
+                        scheduleSilentReconnect()
+                    }
+                }
+                return
             }
-        }
 
-        val callback = lastCallback ?: error("Steam did not respond to LogOn.")
-        if (callback.result == EResult.OK) {
-            val steamId = callback.clientSteamID?.convertToUInt64() ?: 0L
-            clientManager.onLoggedIn(steamId)
-            sessionStore.saveSession(
-                SavedSteamSession(
-                    username = username,
-                    refreshToken = refreshToken,
-                    steamId = steamId,
-                    guardData = guardData,
-                ),
-            )
-            AppLog.i(TAG, "Logged into Steam as ${username.take(2)}*** (steamId=$steamId)")
-            _authState.value = AuthState.LoggedIn(username = username, steamId = steamId)
-        } else {
-            AppLog.w(TAG, "Steam LogOn rejected: ${callback.result}")
-            if (callback.result == EResult.InvalidPassword || callback.result == EResult.Expired) {
-                sessionStore.clearSession()
+            val label = formatLogOnResult(callback.result, callback.extendedResult)
+            AppLog.w(TAG, "Steam LogOn rejected (attempt $attempt): $label")
+            when (classifyLogOnResult(callback.result)) {
+                LogOnFailureKind.TERMINAL_AUTH -> {
+                    sessionStore.clearSession()
+                    _lastConnectionError.value = null
+                    _authState.value = AuthState.Error("Steam rejected sign-in ($label). Please sign in again.")
+                    return
+                }
+
+                LogOnFailureKind.SESSION_REPLACED -> {
+                    suppressAutoReconnect.set(true)
+                    val msg = "Disconnected because this account signed in elsewhere ($label)."
+                    _lastConnectionError.value = msg
+                    _authState.value = if (transientErrorResetsToIdle) AuthState.Idle else AuthState.Error(msg)
+                    return
+                }
+
+                LogOnFailureKind.INVALID_PARAM -> {
+                    if (attempt == 1) {
+                        clientManager.forceReconnect(CONNECT_TIMEOUT_MS, markCurrentBad = true)
+                        continue
+                    }
+                    if (clearSavedOnInvalidParam) {
+                        sessionStore.clearSession()
+                    }
+                    _lastConnectionError.value = null
+                    _authState.value = AuthState.Error("Steam rejected sign-in ($label). Please sign in again.")
+                    return
+                }
+
+                LogOnFailureKind.RETRYABLE -> {
+                    if (attempt == 1) {
+                        clientManager.forceReconnect(CONNECT_TIMEOUT_MS, markCurrentBad = true)
+                        continue
+                    }
+                    if (transientErrorResetsToIdle) {
+                        _lastConnectionError.value = "Steam is temporarily unavailable ($label)."
+                        _authState.value = AuthState.Idle
+                    } else {
+                        _authState.value = AuthState.Error("Steam rejected sign-in ($label). Please try again.")
+                    }
+                    return
+                }
             }
-            _authState.value = AuthState.Error("Steam rejected sign-in (${callback.result}). Please sign in again.")
         }
     }
 
-    private suspend fun ensureConnected(): Boolean {
+    private suspend fun ensureFreshUnauthenticatedConnection(setErrorState: Boolean = true): Boolean {
+        if (!clientManager.hasActiveSession && !logOnInFlight.get()) {
+            return ensureConnected(setErrorState)
+        }
+        if (!hasInternetConnection()) {
+            val msg = "No active internet connection detected."
+            _lastConnectionError.value = msg
+            if (setErrorState) _authState.value = AuthState.Error(msg)
+            return false
+        }
+        return try {
+            clientManager.forceReconnect(CONNECT_TIMEOUT_MS)
+            true
+        } catch (_: TimeoutCancellationException) {
+            val msg = "Could not reach Steam servers. Check your network and retry."
+            AppLog.e(TAG, "Timed out rebuilding fresh Steam CM connection")
+            clientManager.disconnect()
+            _lastConnectionError.value = msg
+            if (setErrorState) _authState.value = AuthState.Error(msg)
+            false
+        } catch (e: Exception) {
+            if (shouldAbortOnCancellation(e, kotlin.coroutines.coroutineContext.isActive)) throw e
+            val msg = formatTransientError(e)
+            AppLog.e(TAG, "Error rebuilding fresh Steam CM connection: $msg", e)
+            clientManager.disconnect()
+            _lastConnectionError.value = msg
+            if (setErrorState) _authState.value = AuthState.Error(msg)
+            false
+        }
+    }
+
+    private suspend fun ensureConnected(setErrorState: Boolean = true): Boolean {
         if (clientManager.isConnected) {
             return true
         }
         if (!hasInternetConnection()) {
-            _authState.value = AuthState.Error("No active internet connection detected.")
+            val msg = "No active internet connection detected."
+            _lastConnectionError.value = msg
+            if (setErrorState) _authState.value = AuthState.Error(msg)
             return false
         }
         return try {
             if (clientManager.connectionState.value != ConnectionState.CONNECTING) {
                 clientManager.connect()
             }
-            withTimeout(CONNECT_TIMEOUT_MS) {
-                clientManager.connectionState.first { state ->
-                    state == ConnectionState.CONNECTED || state == ConnectionState.LOGGED_IN
+            val state =
+                withTimeout(CONNECT_TIMEOUT_MS) {
+                    clientManager.connectionState.first { current ->
+                        current == ConnectionState.CONNECTED ||
+                            current == ConnectionState.LOGGED_IN ||
+                            current == ConnectionState.DISCONNECTED
+                    }
                 }
+            if (state == ConnectionState.DISCONNECTED) {
+                val msg = clientManager.lastDisconnectReason ?: "Could not reach any Steam server."
+                _lastConnectionError.value = msg
+                if (setErrorState) _authState.value = AuthState.Error(msg)
+                false
+            } else {
+                true
             }
-            true
         } catch (_: TimeoutCancellationException) {
+            val msg = "Could not reach Steam servers. Check your network and retry."
             AppLog.e(TAG, "Timed out connecting to Steam CM")
             clientManager.disconnect()
-            _authState.value = AuthState.Error("Could not reach Steam servers. Check your network and retry.")
+            _lastConnectionError.value = msg
+            if (setErrorState) _authState.value = AuthState.Error(msg)
             false
         } catch (e: Exception) {
-            AppLog.e(TAG, "Error connecting to Steam CM", e)
+            if (shouldAbortOnCancellation(e, kotlin.coroutines.coroutineContext.isActive)) throw e
+            val msg = formatTransientError(e)
+            AppLog.e(TAG, "Error connecting to Steam CM: $msg", e)
             clientManager.disconnect()
-            _authState.value = AuthState.Error(e.message ?: "Failed to connect to Steam.")
+            _lastConnectionError.value = msg
+            if (setErrorState) _authState.value = AuthState.Error(msg)
             false
         }
     }
+
+    private fun formatTransientError(error: Exception): String =
+        when (error) {
+            is TimeoutCancellationException -> "Timed out waiting for Steam to respond."
+            is CancellationException -> clientManager.lastDisconnectReason ?: "Steam connection dropped during sign-in."
+            else -> error.message?.takeIf { it.isNotBlank() } ?: "Failed to connect to Steam (${error::class.simpleName})."
+        }
 
     private fun hasInternetConnection(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager

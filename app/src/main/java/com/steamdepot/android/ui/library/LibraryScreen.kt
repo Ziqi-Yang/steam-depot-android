@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Check
@@ -40,7 +41,9 @@ import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -100,6 +103,40 @@ private enum class LibraryFilter(
     CLOUD("Cloud"),
 }
 
+internal enum class LibraryEmptyMode {
+    NO_FILTER_MATCHES,
+    SIGN_IN,
+    CONNECTING,
+    DISCONNECTED,
+    SYNC_ERROR,
+    EMPTY_LIBRARY,
+}
+
+internal fun resolveLibraryEmptyMode(
+    hasGames: Boolean,
+    isSignedIn: Boolean,
+    connectionState: ConnectionState,
+    isReconnecting: Boolean,
+    isAuthBusy: Boolean,
+    syncError: String?,
+): LibraryEmptyMode =
+    when {
+        hasGames -> LibraryEmptyMode.NO_FILTER_MATCHES
+
+        !isSignedIn -> LibraryEmptyMode.SIGN_IN
+
+        isAuthBusy ||
+            isReconnecting ||
+            connectionState == ConnectionState.CONNECTING ||
+            connectionState == ConnectionState.CONNECTED -> LibraryEmptyMode.CONNECTING
+
+        connectionState == ConnectionState.DISCONNECTED -> LibraryEmptyMode.DISCONNECTED
+
+        !syncError.isNullOrBlank() -> LibraryEmptyMode.SYNC_ERROR
+
+        else -> LibraryEmptyMode.EMPTY_LIBRARY
+    }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
@@ -115,6 +152,12 @@ fun LibraryScreen(
     onOpenGame: (Int) -> Unit,
     onOpenSignIn: () -> Unit,
     isSignedIn: Boolean = false,
+    isReconnecting: Boolean = false,
+    reconnectAttempt: Int = 0,
+    isAuthBusy: Boolean = false,
+    connectionError: String? = null,
+    syncError: String? = null,
+    authError: String? = null,
     onReconnect: () -> Unit = {},
     onArtworkMissing: (Int) -> Unit = {},
 ) {
@@ -269,10 +312,10 @@ fun LibraryScreen(
                         )
                     }
                     val statusDotColor =
-                        when (connectionState) {
-                            ConnectionState.LOGGED_IN -> semantic.success
-                            ConnectionState.CONNECTING -> colors.primary
-                            ConnectionState.CONNECTED, ConnectionState.DISCONNECTED -> semantic.warning
+                        when {
+                            connectionState == ConnectionState.LOGGED_IN -> semantic.success
+                            isReconnecting || isAuthBusy || connectionState == ConnectionState.CONNECTING -> colors.primary
+                            else -> semantic.warning
                         }
                     Box(
                         modifier =
@@ -449,11 +492,51 @@ fun LibraryScreen(
             }
         }
 
+        val inlineError =
+            when {
+                connectionState != ConnectionState.LOGGED_IN && isSignedIn -> connectionError
+                else -> syncError
+            }
+        if (syncProgress == null && games.isNotEmpty() && !inlineError.isNullOrBlank()) {
+            val needsReconnect = connectionState != ConnectionState.LOGGED_IN && isSignedIn
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(semantic.warningSoft)
+                        .clickable {
+                            if (needsReconnect) onReconnect() else onRefresh()
+                        }.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = inlineError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = semantic.warning,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = if (needsReconnect) "Reconnect" else "Retry",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = semantic.warning,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+
         PullToRefreshBox(
             isRefreshing = isRefreshing && games.isNotEmpty(),
             onRefresh = {
-                if (connectionState == ConnectionState.LOGGED_IN) {
-                    onRefresh()
+                when {
+                    connectionState == ConnectionState.LOGGED_IN -> onRefresh()
+                    isSignedIn -> onReconnect()
                 }
             },
             modifier = Modifier.fillMaxSize(),
@@ -465,10 +548,22 @@ fun LibraryScreen(
 
                 filteredGames.isEmpty() -> {
                     LibraryEmptyState(
-                        isRefreshing = isRefreshing,
-                        isLoggedIn = connectionState == ConnectionState.LOGGED_IN,
-                        hasGames = games.isNotEmpty(),
-                        syncStage = syncProgress?.stage,
+                        mode =
+                            resolveLibraryEmptyMode(
+                                hasGames = games.isNotEmpty(),
+                                isSignedIn = isSignedIn,
+                                connectionState = connectionState,
+                                isReconnecting = isReconnecting,
+                                isAuthBusy = isAuthBusy,
+                                syncError = syncError,
+                            ),
+                        isReconnecting = isReconnecting,
+                        reconnectAttempt = reconnectAttempt,
+                        connectionError = connectionError,
+                        syncError = syncError,
+                        authError = authError,
+                        onReconnect = onReconnect,
+                        onRefresh = onRefresh,
                         onOpenSignIn = onOpenSignIn,
                         onResetFilters = {
                             searchQuery = ""
@@ -928,16 +1023,24 @@ private fun GameListRowCard(
 
 @Composable
 private fun LibraryEmptyState(
-    isRefreshing: Boolean,
-    isLoggedIn: Boolean,
-    hasGames: Boolean,
-    syncStage: String?,
+    mode: LibraryEmptyMode,
+    isReconnecting: Boolean,
+    reconnectAttempt: Int,
+    connectionError: String?,
+    syncError: String?,
+    authError: String?,
+    onReconnect: () -> Unit,
+    onRefresh: () -> Unit,
     onOpenSignIn: () -> Unit,
     onResetFilters: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Column(
-        modifier = Modifier.fillMaxSize().padding(32.dp),
+        modifier =
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(32.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -949,21 +1052,48 @@ private fun LibraryEmptyState(
                     .background(colors.primaryContainer),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Rounded.SportsEsports,
-                contentDescription = null,
-                tint = colors.onPrimaryContainer,
-                modifier = Modifier.size(30.dp),
-            )
+            if (mode == LibraryEmptyMode.CONNECTING) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(26.dp),
+                    color = colors.onPrimaryContainer,
+                    strokeWidth = 2.6.dp,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.SportsEsports,
+                    contentDescription = null,
+                    tint = colors.onPrimaryContainer,
+                    modifier = Modifier.size(30.dp),
+                )
+            }
         }
         Spacer(modifier = Modifier.height(16.dp))
         Text(
             text =
-                when {
-                    isRefreshing -> syncStage ?: "Fetching your Steam library..."
-                    !isLoggedIn -> "Sign in to load your Steam library"
-                    !hasGames -> "No owned games cached yet"
-                    else -> "No games match your filter"
+                when (mode) {
+                    LibraryEmptyMode.NO_FILTER_MATCHES -> {
+                        "No games match your filter"
+                    }
+
+                    LibraryEmptyMode.SIGN_IN -> {
+                        "Sign in to load your Steam library"
+                    }
+
+                    LibraryEmptyMode.CONNECTING -> {
+                        if (isReconnecting) "Reconnecting to Steam..." else "Connecting to Steam..."
+                    }
+
+                    LibraryEmptyMode.DISCONNECTED -> {
+                        "Disconnected from Steam"
+                    }
+
+                    LibraryEmptyMode.SYNC_ERROR -> {
+                        "Couldn't load your library"
+                    }
+
+                    LibraryEmptyMode.EMPTY_LIBRARY -> {
+                        "No owned games found yet"
+                    }
                 },
             style = MaterialTheme.typography.titleMedium,
             color = colors.onSurface,
@@ -972,23 +1102,84 @@ private fun LibraryEmptyState(
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text =
-                if (hasGames) {
-                    "Try clearing your search or switching back to All games."
-                } else {
-                    "You can also tap #ID in the search bar to inspect or download any owned Steam AppID directly."
+                when (mode) {
+                    LibraryEmptyMode.NO_FILTER_MATCHES -> {
+                        "Try clearing your search or switching back to All games."
+                    }
+
+                    LibraryEmptyMode.SIGN_IN -> {
+                        authError?.takeIf { it.isNotBlank() }
+                            ?: "You can also tap #ID in the search bar to inspect or download any owned Steam AppID directly."
+                    }
+
+                    LibraryEmptyMode.CONNECTING -> {
+                        if (isReconnecting && reconnectAttempt > 0) {
+                            "Attempt $reconnectAttempt — restoring your saved Steam session."
+                        } else {
+                            "Restoring your saved Steam session..."
+                        }
+                    }
+
+                    LibraryEmptyMode.DISCONNECTED -> {
+                        connectionError?.takeIf { it.isNotBlank() }
+                            ?: "Your Steam session is saved. Tap below to reconnect without signing in again."
+                    }
+
+                    LibraryEmptyMode.SYNC_ERROR -> {
+                        syncError?.takeIf { it.isNotBlank() }
+                            ?: "Tap Retry Sync to fetch your owned Steam games again."
+                    }
+
+                    LibraryEmptyMode.EMPTY_LIBRARY -> {
+                        "Pull down or tap Refresh to load your Steam library, or tap #ID in the search bar to inspect any owned AppID directly."
+                    }
                 },
             style = MaterialTheme.typography.bodyMedium,
             color = colors.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(18.dp))
-        if (!isLoggedIn) {
-            Button(onClick = onOpenSignIn, shape = CircleShape) {
-                Text("Open Steam Sign-In")
+        when (mode) {
+            LibraryEmptyMode.SIGN_IN -> {
+                Button(onClick = onOpenSignIn, shape = CircleShape) {
+                    Text("Open Steam Sign-In")
+                }
             }
-        } else if (hasGames) {
-            Button(onClick = onResetFilters, shape = CircleShape) {
-                Text("Reset Filters")
+
+            LibraryEmptyMode.CONNECTING -> {
+                if (isReconnecting) {
+                    FilledTonalButton(onClick = onReconnect, shape = CircleShape) {
+                        Text("Retry Now")
+                    }
+                }
+            }
+
+            LibraryEmptyMode.DISCONNECTED -> {
+                Button(onClick = onReconnect, shape = CircleShape) {
+                    Text("Reconnect to Steam")
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                TextButton(onClick = onOpenSignIn) {
+                    Text("Switch Account")
+                }
+            }
+
+            LibraryEmptyMode.SYNC_ERROR -> {
+                Button(onClick = onRefresh, shape = CircleShape) {
+                    Text("Retry Sync")
+                }
+            }
+
+            LibraryEmptyMode.EMPTY_LIBRARY -> {
+                Button(onClick = onRefresh, shape = CircleShape) {
+                    Text("Refresh Library")
+                }
+            }
+
+            LibraryEmptyMode.NO_FILTER_MATCHES -> {
+                Button(onClick = onResetFilters, shape = CircleShape) {
+                    Text("Reset Filters")
+                }
             }
         }
     }

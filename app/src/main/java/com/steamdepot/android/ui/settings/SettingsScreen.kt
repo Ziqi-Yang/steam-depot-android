@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.steamdepot.android.BuildConfig
 import com.steamdepot.android.steam.AuthState
+import com.steamdepot.android.steam.ConnectionState
 import com.steamdepot.android.storage.LibraryViewMode
 import com.steamdepot.android.storage.StorageManager
 import com.steamdepot.android.storage.StorageSettings
@@ -105,6 +106,9 @@ fun SettingsScreen(
     onSetDetailCoverExpanded: (Boolean) -> Unit,
     onResetCdnCache: () -> Unit,
     onClearMetadataCache: () -> Unit,
+    connectionState: ConnectionState = ConnectionState.LOGGED_IN,
+    isReconnecting: Boolean = false,
+    onReconnect: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val semantic = DepotTheme.colors
@@ -147,6 +151,22 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val isLoggedIn = authState is AuthState.LoggedIn
+                val isBusyConnecting =
+                    isReconnecting ||
+                        connectionState == ConnectionState.CONNECTING ||
+                        connectionState == ConnectionState.CONNECTED
+                val statusDotColor =
+                    when {
+                        connectionState == ConnectionState.LOGGED_IN -> semantic.success
+                        isBusyConnecting -> colors.primary
+                        else -> semantic.warning
+                    }
+                val statusLabel =
+                    when {
+                        connectionState == ConnectionState.LOGGED_IN -> "Online"
+                        isBusyConnecting -> "Reconnecting..."
+                        else -> "Disconnected"
+                    }
                 val initials =
                     if (authState is AuthState.LoggedIn) {
                         computeMonogramInitials(authState.username).take(2)
@@ -175,7 +195,7 @@ fun SettingsScreen(
                                     .align(Alignment.BottomEnd)
                                     .size(13.dp)
                                     .clip(CircleShape)
-                                    .background(semantic.success)
+                                    .background(statusDotColor)
                                     .border(2.dp, expressiveCardColor(), CircleShape),
                         )
                     }
@@ -191,7 +211,7 @@ fun SettingsScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "${authState.steamId} · Online",
+                            text = "${authState.steamId} · $statusLabel",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.onSurfaceVariant,
                             maxLines = 1,
@@ -212,19 +232,40 @@ fun SettingsScreen(
                 }
 
                 if (isLoggedIn) {
-                    Box(
-                        modifier =
-                            Modifier
-                                .clip(CircleShape)
-                                .background(colors.surfaceContainer)
-                                .clickable { showSignOutDialog = true }
-                                .padding(horizontal = 13.dp, vertical = 8.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = "Sign Out",
-                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
-                            color = colors.onSurface,
-                        )
+                        if (connectionState == ConnectionState.DISCONNECTED && !isReconnecting) {
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .clip(CircleShape)
+                                        .background(colors.primary)
+                                        .clickable(onClick = onReconnect)
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    text = "Reconnect",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                                    color = colors.onPrimary,
+                                )
+                            }
+                        }
+                        Box(
+                            modifier =
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceContainer)
+                                    .clickable { showSignOutDialog = true }
+                                    .padding(horizontal = 13.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = "Sign Out",
+                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
+                                color = colors.onSurface,
+                            )
+                        }
                     }
                 } else {
                     Box(

@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.security.KeyStore
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -43,6 +44,8 @@ class SteamSessionStore(
         private const val IV_LENGTH_BYTES = 12
         private const val HINT_PREFS_NAME = "steam_depot_session_hint"
         private const val KEY_HAS_SESSION_HINT = "has_saved_session"
+        private const val KEY_SAVED_USERNAME = "saved_username"
+        private const val KEY_LOGIN_ID = "steam_login_id"
         private val KEY_ENCRYPTED_SESSION = stringPreferencesKey("encrypted_session_v1")
 
         private val json =
@@ -52,6 +55,7 @@ class SteamSessionStore(
     }
 
     private val hintPrefs = context.getSharedPreferences(HINT_PREFS_NAME, Context.MODE_PRIVATE)
+    private val loginIdLock = Any()
 
     val sessionFlow: Flow<SavedSteamSession?> =
         context.sessionDataStore.data.map { prefs ->
@@ -61,8 +65,27 @@ class SteamSessionStore(
 
     fun hasSavedSessionSync(): Boolean = hintPrefs.getBoolean(KEY_HAS_SESSION_HINT, false)
 
+    fun savedUsernameSync(): String? = hintPrefs.getString(KEY_SAVED_USERNAME, null)?.takeIf { it.isNotBlank() }
+
+    /**
+     * Returns a persistent, non-zero per-install Steam login ID so WebSocket sessions (which report
+     * local IP 0.0.0.0) never collide with other SteamKit2/JavaSteam clients on the same account.
+     */
+    fun getOrCreateLoginId(): Int =
+        synchronized(loginIdLock) {
+            val existing = hintPrefs.getInt(KEY_LOGIN_ID, 0)
+            if (existing != 0) return@synchronized existing
+            val generated = SecureRandom().nextInt(Int.MAX_VALUE - 1) + 1
+            hintPrefs.edit().putInt(KEY_LOGIN_ID, generated).apply()
+            generated
+        }
+
     fun clearSessionHintSync() {
-        hintPrefs.edit().putBoolean(KEY_HAS_SESSION_HINT, false).apply()
+        hintPrefs
+            .edit()
+            .putBoolean(KEY_HAS_SESSION_HINT, false)
+            .remove(KEY_SAVED_USERNAME)
+            .apply()
     }
 
     /**
@@ -70,12 +93,43 @@ class SteamSessionStore(
      * (handles seamless upgrade from installs created before the hint existed).
      */
     suspend fun resolveHasSavedSession(): Boolean {
-        val hasSession = loadSession() != null
-        hintPrefs.edit().putBoolean(KEY_HAS_SESSION_HINT, hasSession).apply()
-        return hasSession
+        val session = loadSession()
+        if (session != null) {
+            hintPrefs
+                .edit()
+                .putBoolean(KEY_HAS_SESSION_HINT, true)
+                .putString(KEY_SAVED_USERNAME, session.username)
+                .apply()
+            return true
+        }
+        clearSessionHintSync()
+        return false
     }
 
-    suspend fun loadSession(): SavedSteamSession? = sessionFlow.first()
+    suspend fun loadSession(): SavedSteamSession? {
+        val prefs = context.sessionDataStore.data.first()
+        val blob = prefs[KEY_ENCRYPTED_SESSION]
+        if (blob == null) {
+            if (hasSavedSessionSync()) {
+                clearSessionHintSync()
+            }
+            return null
+        }
+        val decoded = decryptSession(blob)
+        if (decoded == null) {
+            AppLog.w(TAG, "Clearing unreadable saved Steam session and stale hint")
+            clearSession()
+            return null
+        }
+        if (savedUsernameSync() != decoded.username || !hasSavedSessionSync()) {
+            hintPrefs
+                .edit()
+                .putBoolean(KEY_HAS_SESSION_HINT, true)
+                .putString(KEY_SAVED_USERNAME, decoded.username)
+                .apply()
+        }
+        return decoded
+    }
 
     suspend fun saveSession(session: SavedSteamSession) {
         val plaintext = json.encodeToString(session).toByteArray(Charsets.UTF_8)
@@ -83,7 +137,11 @@ class SteamSessionStore(
         context.sessionDataStore.edit { prefs ->
             prefs[KEY_ENCRYPTED_SESSION] = encrypted
         }
-        hintPrefs.edit().putBoolean(KEY_HAS_SESSION_HINT, true).apply()
+        hintPrefs
+            .edit()
+            .putBoolean(KEY_HAS_SESSION_HINT, true)
+            .putString(KEY_SAVED_USERNAME, session.username)
+            .apply()
         AppLog.i(TAG, "Saved encrypted session for ${session.username.take(2)}***")
     }
 

@@ -70,6 +70,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import coil3.SingletonImageLoader
 import com.steamdepot.android.AppContainer
+import com.steamdepot.android.library.shouldAutoSyncLibrary
 import com.steamdepot.android.steam.AuthState
 import com.steamdepot.android.storage.StorageSettings
 import com.steamdepot.android.storage.StorageVolumeStats
@@ -113,10 +114,16 @@ fun SteamDepotRoot(
     val scope = rememberCoroutineScope()
 
     val authState by container.authManager.authState.collectAsStateWithLifecycle()
+    val isReconnecting by container.authManager.isReconnecting.collectAsStateWithLifecycle()
+    val reconnectAttempt by container.authManager.reconnectAttempt.collectAsStateWithLifecycle()
+    val connectionError by container.authManager.lastConnectionError.collectAsStateWithLifecycle()
     val connectionState by container.steamClientManager.connectionState.collectAsStateWithLifecycle()
+    val licenses by container.steamClientManager.licenses.collectAsStateWithLifecycle()
     val games by container.libraryRepository.games.collectAsStateWithLifecycle()
     val isRefreshingLibrary by container.libraryRepository.isRefreshing.collectAsStateWithLifecycle()
     val librarySyncProgress by container.libraryRepository.syncProgress.collectAsStateWithLifecycle()
+    val librarySyncError by container.libraryRepository.syncError.collectAsStateWithLifecycle()
+    val lastCleanSyncKey by container.libraryRepository.lastCleanSyncKey.collectAsStateWithLifecycle()
     val downloadState by container.downloadCoordinator.state.collectAsStateWithLifecycle()
     val activeSpeedHistory by container.downloadCoordinator.activeSpeedHistory.collectAsStateWithLifecycle()
     val activeVerification by container.downloadCoordinator.activeVerification.collectAsStateWithLifecycle()
@@ -139,6 +146,15 @@ fun SteamDepotRoot(
         }
     val hasSavedOrLoggedInSession =
         authState is AuthState.LoggedIn || container.sessionStore.hasSavedSessionSync()
+    val currentSteamId =
+        (authState as? AuthState.LoggedIn)?.steamId?.takeIf { it != 0L }
+            ?: container.steamClientManager.currentSteamId
+    val hasLicenses = licenses.isNotEmpty()
+    val isAuthBusy = authState is AuthState.Connecting || authState is AuthState.Authenticating
+    val authError = (authState as? AuthState.Error)?.message
+    val accountUsername =
+        (authState as? AuthState.LoggedIn)?.username
+            ?: if (hasSavedOrLoggedInSession) container.sessionStore.savedUsernameSync() else null
 
     // Synchronous frame-1 start destination — eliminates cold-start blank screen completely
     val initialDestination =
@@ -189,9 +205,20 @@ fun SteamDepotRoot(
                     }
                 }
             }
-            if (games.isEmpty()) {
-                container.libraryRepository.refreshOwnedGames()
-            }
+        }
+    }
+
+    LaunchedEffect(currentSteamId, connectionState, hasLicenses, games.isEmpty(), isRefreshingLibrary, lastCleanSyncKey) {
+        if (shouldAutoSyncLibrary(
+                steamId = currentSteamId,
+                connectionState = connectionState,
+                hasLicenses = hasLicenses,
+                isGamesEmpty = games.isEmpty(),
+                isRefreshing = isRefreshingLibrary,
+                lastCleanSyncKey = lastCleanSyncKey,
+            )
+        ) {
+            container.libraryRepository.triggerRefreshOwnedGames()
         }
     }
 
@@ -378,21 +405,27 @@ fun SteamDepotRoot(
                                 MainTab.LIBRARY -> {
                                     LibraryScreen(
                                         games = games,
-                                        accountUsername = (authState as? AuthState.LoggedIn)?.username,
+                                        accountUsername = accountUsername,
                                         connectionState = connectionState,
                                         isRefreshing = isRefreshingLibrary,
                                         syncProgress = librarySyncProgress,
                                         downloadState = downloadState,
                                         viewMode = storageSettings.libraryViewMode,
                                         isSignedIn = hasSavedOrLoggedInSession,
+                                        isReconnecting = isReconnecting,
+                                        reconnectAttempt = reconnectAttempt,
+                                        isAuthBusy = isAuthBusy,
+                                        connectionError = connectionError,
+                                        syncError = librarySyncError,
+                                        authError = authError,
                                         onChangeViewMode = { mode ->
                                             scope.launch { container.storageManager.setLibraryViewMode(mode) }
                                         },
                                         onRefresh = {
-                                            scope.launch { container.libraryRepository.refreshOwnedGames() }
+                                            container.libraryRepository.triggerRefreshOwnedGames()
                                         },
                                         onReconnect = {
-                                            scope.launch { container.authManager.resumeSavedSession(silent = false) }
+                                            container.authManager.resumeSavedSession(silent = false)
                                         },
                                         onArtworkMissing = { appId ->
                                             container.libraryRepository.requestMissingArtworkResolution(appId)
@@ -462,6 +495,7 @@ fun SteamDepotRoot(
                                         onSignIn = { navController.navigate(Routes.SIGN_IN) },
                                         onSignOut = {
                                             container.authManager.signOut()
+                                            container.libraryRepository.clearSyncState()
                                             navController.navigate(Routes.SIGN_IN) {
                                                 popUpTo(0) { inclusive = true }
                                             }
@@ -512,6 +546,11 @@ fun SteamDepotRoot(
                                                     cacheBytes = container.storageManager.calculateCacheBytes()
                                                 }
                                             }
+                                        },
+                                        connectionState = connectionState,
+                                        isReconnecting = isReconnecting,
+                                        onReconnect = {
+                                            container.authManager.resumeSavedSession(silent = false)
                                         },
                                     )
                                 }
